@@ -1,0 +1,16 @@
+name = "battery-switch-cloud"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+# 自定义域名：部署时 Cloudflare 自动创建 DNS 记录并签发证书
+routes = [
+  { pattern = "bat.250886.xyz", custom_domain = true },
+]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "battery-switch-db"
+database_id = "77e38b67-88ca-49c0-8b1a-9350d736238b"
+
+# JWT_SECRET 不写在这里，用 `wrangler secret put JWT_SECRET` 设置（见 README）
