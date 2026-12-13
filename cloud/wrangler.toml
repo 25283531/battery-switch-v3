@@ -13,4 +13,5 @@ binding = "DB"
 database_name = "battery-switch-db"
 database_id = "77e38b67-88ca-49c0-8b1a-9350d736238b"
 
-# JWT_SECRET 不写在这里，用 `wrangler secret put JWT_SECRET` 设置（见 README）
+# JWT_SECRET 与 SMTP_HOST/SMTP_PORT/SMTP_USER/SMTP_PASS/SMTP_FROM
+# 都不写在这里，用 `wrangler secret put <NAME>` 设置（见 README）

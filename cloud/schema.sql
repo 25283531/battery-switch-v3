@@ -4,7 +4,20 @@ CREATE TABLE IF NOT EXISTS users (
   email TEXT NOT NULL UNIQUE,
   pass_hash TEXT NOT NULL,
   salt TEXT NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  email_verified INTEGER NOT NULL DEFAULT 0,
+  token_version INTEGER NOT NULL DEFAULT 0,
+  verify_code_hash TEXT,
+  verify_code_salt TEXT,
+  verify_expires_at INTEGER,
+  verify_attempts INTEGER NOT NULL DEFAULT 0,
+  reset_code_hash TEXT,
+  reset_code_salt TEXT,
+  reset_expires_at INTEGER,
+  reset_attempts INTEGER NOT NULL DEFAULT 0,
+  code_sent_at INTEGER,
+  code_send_count INTEGER NOT NULL DEFAULT 0,
+  code_send_window_start INTEGER
 );
 CREATE TABLE IF NOT EXISTS devices (
   id TEXT PRIMARY KEY,

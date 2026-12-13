@@ -3,6 +3,8 @@
 // 安卓 App 账号登录后认领设备、看状态/历史、改设置。
 // 协议见 cloud/README.md。无构建步骤，纯 JS module worker。
 
+import { connect } from "cloudflare:sockets";
+
 const JSON_HEADERS = { "Content-Type": "application/json; charset=utf-8" };
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -13,6 +15,19 @@ const ONLINE_WINDOW_S = 180; // last_seen 3 分钟内视为在线
 const TOKEN_TTL_S = 30 * 24 * 3600;
 const PBKDF2_ITERATIONS = 100000;
 const DEVICE_COMMANDS = ["set_settings", "clear_scrap", "clear_scrap_all", "reboot", "factory_reset"];
+const CODE_TTL_S = 10 * 60;          // 邮箱验证码有效期 10 分钟
+const CODE_MAX_ATTEMPTS = 5;         // 单个验证码最多试错 5 次
+const CODE_RESEND_COOLDOWN_S = 60;   // 同一邮箱两次发码至少间隔 60 秒
+const CODE_MAX_SENDS_PER_HOUR = 5;   // 同一邮箱每小时最多发 5 封验证码邮件
+// 一次性/临时邮箱域名黑名单（防注册机批量注册）
+const DISPOSABLE_EMAIL_DOMAINS = new Set([
+  "10minutemail.com", "bccto.me", "dispostable.com", "emailondeck.com",
+  "fakeinbox.com", "getnada.com", "guerrillamail.com", "guerrillamailblock.com",
+  "maildrop.cc", "mailinator.com", "mintemail.com", "mohmal.com",
+  "pokemail.net", "sharklasers.com", "spam4.me", "temp-mail.org",
+  "tempinbox.com", "tempmail.com", "throwawaymail.com", "trashmail.com",
+  "yopmail.com",
+]);
 
 function json(obj, status = 200) {
   return new Response(JSON.stringify(obj), { status, headers: { ...JSON_HEADERS, ...CORS_HEADERS } });
@@ -43,6 +58,13 @@ function b64urlDecode(str) {
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
+function b64Bytes(bytes) {
+  let s = "";
+  const arr = new Uint8Array(bytes);
+  for (let i = 0; i < arr.length; i += 0x8000)
+    s += String.fromCharCode(...arr.subarray(i, i + 0x8000));
+  return btoa(s);
+}
 function hex(bytes) {
   return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
@@ -65,7 +87,8 @@ async function pbkdf2(password, saltHex) {
 async function signJwt(env, user) {
   const header = b64url(enc.encode(JSON.stringify({ alg: "HS256", typ: "JWT" })));
   const payload = b64url(enc.encode(JSON.stringify({
-    sub: user.id, email: user.email, iat: nowS(), exp: nowS() + TOKEN_TTL_S,
+    sub: user.id, email: user.email, tv: user.token_version || 0,
+    iat: nowS(), exp: nowS() + TOKEN_TTL_S,
   })));
   const data = `${header}.${payload}`;
   const key = await crypto.subtle.importKey("raw", enc.encode(env.JWT_SECRET),
@@ -97,7 +120,24 @@ async function readJson(request, maxBytes = 65536) {
   if (typeof obj !== "object" || obj === null || Array.isArray(obj)) throw new Error("bad_json");
   return obj;
 }
-const isEmail = (s) => typeof s === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s) && s.length <= 254;
+const isEmail = (s) => {
+  if (typeof s !== "string" || s.length > 254) return false;
+  const parts = s.split("@");
+  if (parts.length !== 2) return false;
+  const [local, domain] = parts;
+  if (!local || local.length > 64 || local.startsWith(".") || local.endsWith(".")
+      || local.includes("..") || !/^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+$/.test(local)) return false;
+  const labels = domain.split(".");
+  if (labels.length < 2) return false;
+  if (!/^[A-Za-z]{2,}$/.test(labels[labels.length - 1])) return false;
+  return labels.every((label) => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(label));
+};
+const isDisposableEmail = (email) => {
+  const domain = email.split("@")[1] || "";
+  for (const blocked of DISPOSABLE_EMAIL_DOMAINS)
+    if (domain === blocked || domain.endsWith(`.${blocked}`)) return true;
+  return false;
+};
 const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
 // auth 接口简单限流：同 IP 10 分钟内最多 30 次
@@ -114,14 +154,210 @@ async function rateLimitAuth(env, request) {
   return row && row.count > 30;
 }
 
+// ---------- SMTP 发信（阿里云企业邮箱，465 隐式 TLS） ----------
+// 配置只从 Worker secrets 读：SMTP_HOST / SMTP_PORT / SMTP_USER / SMTP_PASS / SMTP_FROM。
+async function smtpSend(env, { to, subject, text }) {
+  const host = env.SMTP_HOST;
+  const port = parseInt(env.SMTP_PORT || "465", 10);
+  const user = env.SMTP_USER;
+  const pass = env.SMTP_PASS;
+  const from = env.SMTP_FROM || user;
+  if (!host || !user || !pass || !from || !Number.isFinite(port))
+    throw new Error("smtp_not_configured");
+  if (/[\r\n]/.test(to) || /[\r\n]/.test(from)) throw new Error("smtp_bad_address");
+
+  const socket = connect(
+    { hostname: host, port },
+    { secureTransport: "on", allowHalfOpen: false },
+  );
+  const writer = socket.writable.getWriter();
+  const reader = socket.readable.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  async function readReply(stage) {
+    const deadline = Date.now() + 15000;
+    for (;;) {
+      const lines = buffer.split("\r\n");
+      // buffer 末尾若不是完整行，最后一截留在 buffer 里
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const m = line.match(/^(\d{3})([ -])(.*)$/);
+        if (!m) continue;
+        if (m[2] === "-") continue; // 多行回复的中间行
+        return { code: parseInt(m[1], 10), text: m[3] };
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error(`smtp_timeout_${stage}`);
+      const chunk = await Promise.race([
+        reader.read(),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error(`smtp_timeout_${stage}`)), remaining)),
+      ]);
+      if (chunk.done) throw new Error(`smtp_closed_${stage}`);
+      buffer += decoder.decode(chunk.value, { stream: true });
+    }
+  }
+  async function command(line, stage, expected) {
+    await writer.write(enc.encode(`${line}\r\n`));
+    const reply = await readReply(stage);
+    if (!expected.includes(reply.code)) throw new Error(`smtp_${stage}_${reply.code}`);
+    return reply;
+  }
+
+  try {
+    const greeting = await readReply("greeting");
+    if (greeting.code !== 220) throw new Error(`smtp_greeting_${greeting.code}`);
+    await command("EHLO bat.250886.xyz", "ehlo", [250]);
+    await command("AUTH LOGIN", "auth", [334]);
+    await command(b64Bytes(enc.encode(user)), "auth_user", [334]);
+    await command(b64Bytes(enc.encode(pass)), "auth_pass", [235]);
+    await command(`MAIL FROM:<${from}>`, "mail_from", [250]);
+    await command(`RCPT TO:<${to}>`, "rcpt_to", [250, 251]);
+    await command("DATA", "data", [354]);
+    const fromDomain = from.split("@")[1] || "250886.xyz";
+    const displayName = b64Bytes(enc.encode("电池切换板云端"));
+    const subjectB64 = b64Bytes(enc.encode(subject));
+    const bodyB64 = b64Bytes(enc.encode(text)).replace(/(.{76})/g, "$1\r\n");
+    const message = [
+      `From: =?UTF-8?B?${displayName}?= <${from}>`,
+      `To: <${to}>`,
+      `Subject: =?UTF-8?B?${subjectB64}?=`,
+      `Date: ${new Date().toUTCString()}`,
+      `Message-ID: <${crypto.randomUUID()}@${fromDomain}>`,
+      "MIME-Version: 1.0",
+      "Content-Type: text/plain; charset=utf-8",
+      "Content-Transfer-Encoding: base64",
+      "",
+      bodyB64,
+      ".",
+      "",
+    ].join("\r\n");
+    await writer.write(enc.encode(message));
+    const accepted = await readReply("message");
+    if (accepted.code !== 250) throw new Error(`smtp_message_${accepted.code}`);
+    try { await command("QUIT", "quit", [221]); } catch { /* 已投递，忽略 */ }
+  } finally {
+    try { await writer.close(); } catch { /* ignore */ }
+    try { reader.releaseLock(); } catch { /* ignore */ }
+    try { await socket.close(); } catch { /* ignore */ }
+  }
+}
+
+function randomCode() {
+  // 拒绝采样，避免取模偏差
+  const limit = Math.floor(0x100000000 / 1000000) * 1000000;
+  const buf = new Uint32Array(1);
+  do { crypto.getRandomValues(buf); } while (buf[0] >= limit);
+  return String(buf[0] % 1000000).padStart(6, "0");
+}
+
+// 发码限流：同邮箱 60 秒冷却、每小时最多 5 封（注册与找回密码共用额度）
+function codeSendLimit(user, ts) {
+  if (user && user.code_sent_at && ts - user.code_sent_at < CODE_RESEND_COOLDOWN_S)
+    return { limited: true, retryAfter: CODE_RESEND_COOLDOWN_S - (ts - user.code_sent_at) };
+  if (user && user.code_send_window_start
+      && ts - user.code_send_window_start < 3600
+      && (user.code_send_count || 0) >= CODE_MAX_SENDS_PER_HOUR)
+    return { limited: true, retryAfter: 3600 - (ts - user.code_send_window_start) };
+  return { limited: false };
+}
+
+async function sendCodeEmail(env, email, purpose, code) {
+  const isReset = purpose === "reset";
+  const subject = isReset ? "电池切换板找回密码验证码" : "电池切换板注册验证码";
+  const action = isReset ? "找回电池切换板云端账号密码" : "注册电池切换板云端账号";
+  const text = [
+    `您正在${action}。`,
+    "",
+    `验证码：${code}`,
+    "",
+    `验证码 ${CODE_TTL_S / 60} 分钟内有效，请勿泄露给他人。`,
+    isReset
+      ? "如非本人操作，请忽略本邮件，并建议检查账号安全。"
+      : "如非本人操作，请忽略本邮件。",
+    "",
+  ].join("\n");
+  await smtpSend(env, { to: email, subject, text });
+}
+
+// 给已存在的用户行发验证码。purpose: "verify"（注册）| "reset"（找回密码），
+// 两类码存不同列、不能串用。返回 {sent} / {limited, retryAfter} / {failed:true}
+async function issueCode(env, user, purpose) {
+  const ts = nowS();
+  const limit = codeSendLimit(user, ts);
+  if (limit.limited) return limit;
+  const code = randomCode();
+  const salt = hex(crypto.getRandomValues(new Uint8Array(16)));
+  const hash = await pbkdf2(code, salt);
+  const expires = ts + CODE_TTL_S;
+  if (purpose === "reset") {
+    await env.DB.prepare(
+      `UPDATE users SET reset_code_hash = ?1, reset_code_salt = ?2,
+         reset_expires_at = ?3, reset_attempts = 0 WHERE id = ?4`
+    ).bind(hash, salt, expires, user.id).run();
+  } else {
+    await env.DB.prepare(
+      `UPDATE users SET verify_code_hash = ?1, verify_code_salt = ?2,
+         verify_expires_at = ?3, verify_attempts = 0 WHERE id = ?4`
+    ).bind(hash, salt, expires, user.id).run();
+  }
+  try {
+    await sendCodeEmail(env, user.email, purpose, code);
+  } catch (e) {
+    console.error("send code email failed", e && e.message);
+    return { failed: true };
+  }
+  const inWindow = user.code_send_window_start
+    && ts - user.code_send_window_start < 3600;
+  await env.DB.prepare(
+    `UPDATE users SET code_sent_at = ?1, code_send_window_start = ?2,
+       code_send_count = ?3 WHERE id = ?4`
+  ).bind(ts, inWindow ? user.code_send_window_start : ts,
+    inWindow ? (user.code_send_count || 0) + 1 : 1, user.id).run();
+  return { sent: true };
+}
+
+// 校验验证码。返回 {ok:true} 或 {error, status}；错码计次，满 5 次锁码。
+async function checkCode(env, user, purpose, code) {
+  const prefix = purpose === "reset" ? "reset" : "verify";
+  const hash = user[`${prefix}_code_hash`];
+  const salt = user[`${prefix}_code_salt`];
+  const expires = user[`${prefix}_expires_at`];
+  const attempts = user[`${prefix}_attempts`] || 0;
+  if (!hash || !salt) return { error: "invalid_code", status: 400 };
+  if (attempts >= CODE_MAX_ATTEMPTS) return { error: "too_many_attempts", status: 429 };
+  if (!expires || expires < nowS()) return { error: "code_expired", status: 400 };
+  if (typeof code !== "string" || !/^\d{6}$/.test(code))
+    return { error: "invalid_code", status: 400 };
+  const candidate = await pbkdf2(code, salt);
+  if (!timingSafeEqual(candidate, hash)) {
+    await env.DB.prepare(
+      `UPDATE users SET ${prefix}_attempts = ${prefix}_attempts + 1 WHERE id = ?1`
+    ).bind(user.id).run();
+    if (attempts + 1 >= CODE_MAX_ATTEMPTS)
+      return { error: "too_many_attempts", status: 429 };
+    return { error: "invalid_code", status: 400 };
+  }
+  return { ok: true };
+}
+
+async function getUserByEmail(env, email) {
+  return env.DB.prepare("SELECT * FROM users WHERE email = ?1").bind(email).first();
+}
+
 async function requireUser(env, request) {
   const auth = request.headers.get("Authorization") || "";
   if (!auth.startsWith("Bearer ")) return null;
   const payload = await verifyJwt(env, auth.slice(7).trim());
   if (!payload) return null;
-  const user = await env.DB.prepare("SELECT id, email FROM users WHERE id = ?1")
-    .bind(payload.sub).first();
-  return user || null;
+  const user = await env.DB.prepare(
+    "SELECT id, email, email_verified, token_version FROM users WHERE id = ?1"
+  ).bind(payload.sub).first();
+  if (!user || !user.email_verified) return null;
+  // 找回密码重置后 token_version 递增，旧 token 全部失效
+  if ((payload.tv || 0) !== (user.token_version || 0)) return null;
+  return user;
 }
 
 // 设备鉴权：X-Device-Id + X-Device-Secret（与认领时存的 SHA-256 比对）
@@ -207,6 +443,9 @@ async function deviceAck(env, request) {
 }
 
 // ---------- 用户端 ----------
+// 注册：建未验证账号并发邮箱验证码，验证通过前不发 token、不能登录。
+// 已验证邮箱重复注册返回 409；未验证的同邮箱重新注册会覆盖密码并重发码
+// （发码限流照常生效，防止拿别人的邮箱刷邮件）。
 async function authRegister(env, request) {
   if (await rateLimitAuth(env, request)) return err("rate_limited", 429);
   let body;
@@ -214,16 +453,119 @@ async function authRegister(env, request) {
   const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   const password = typeof body.password === "string" ? body.password : "";
   if (!isEmail(email)) return err("bad_email");
+  if (isDisposableEmail(email)) return err("disposable_email");
   if (password.length < 8 || password.length > 128) return err("password_too_short");
-  const exists = await env.DB.prepare("SELECT id FROM users WHERE email = ?1").bind(email).first();
-  if (exists) return err("email_taken", 409);
+  let user = await getUserByEmail(env, email);
+  if (user && user.email_verified) return err("email_taken", 409);
+  if (user) {
+    const limit = codeSendLimit(user, nowS());
+    if (limit.limited)
+      return json({ ok: false, error: "resend_cooldown", retry_after: limit.retryAfter }, 429);
+  }
   const salt = hex(crypto.getRandomValues(new Uint8Array(16)));
   const hash = await pbkdf2(password, salt);
-  const res = await env.DB.prepare(
-    "INSERT INTO users (email, pass_hash, salt, created_at) VALUES (?1, ?2, ?3, ?4)"
-  ).bind(email, hash, salt, nowS()).run();
-  const user = { id: res.meta.last_row_id, email };
-  return json({ ok: true, token: await signJwt(env, user), user });
+  if (user) {
+    await env.DB.prepare(
+      "UPDATE users SET pass_hash = ?1, salt = ?2 WHERE id = ?3"
+    ).bind(hash, salt, user.id).run();
+    user = { ...user, pass_hash: hash, salt };
+  } else {
+    const res = await env.DB.prepare(
+      `INSERT INTO users (email, pass_hash, salt, created_at, email_verified, token_version)
+       VALUES (?1, ?2, ?3, ?4, 0, 0)`
+    ).bind(email, hash, salt, nowS()).run();
+    user = {
+      id: res.meta.last_row_id, email,
+      code_sent_at: null, code_send_count: 0, code_send_window_start: null,
+    };
+  }
+  const issued = await issueCode(env, user, "verify");
+  if (issued.limited)
+    return json({ ok: false, error: "resend_cooldown", retry_after: issued.retryAfter }, 429);
+  if (issued.failed) return err("email_send_failed", 502);
+  return json({ ok: true, need_verify: true, email, expires_in: CODE_TTL_S });
+}
+
+async function authVerify(env, request) {
+  if (await rateLimitAuth(env, request)) return err("rate_limited", 429);
+  let body;
+  try { body = await readJson(request); } catch { return err("bad_json"); }
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  const user = isEmail(email) ? await getUserByEmail(env, email) : null;
+  if (!user || user.email_verified) return err("invalid_code");
+  const checked = await checkCode(env, user, "verify", body.code);
+  if (!checked.ok) return err(checked.error, checked.status);
+  await env.DB.prepare(
+    `UPDATE users SET email_verified = 1, verify_code_hash = NULL,
+       verify_code_salt = NULL, verify_expires_at = NULL, verify_attempts = 0
+     WHERE id = ?1`
+  ).bind(user.id).run();
+  return json({
+    ok: true,
+    token: await signJwt(env, user),
+    user: { id: user.id, email: user.email },
+  });
+}
+
+// 重发注册验证码。不存在/已验证的邮箱也返回 ok，不泄露账号是否存在。
+async function authResend(env, request) {
+  if (await rateLimitAuth(env, request)) return err("rate_limited", 429);
+  let body;
+  try { body = await readJson(request); } catch { return err("bad_json"); }
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  const user = isEmail(email) ? await getUserByEmail(env, email) : null;
+  if (!user || user.email_verified)
+    return json({ ok: true, need_verify: true, expires_in: CODE_TTL_S });
+  const issued = await issueCode(env, user, "verify");
+  if (issued.limited)
+    return json({ ok: false, error: "resend_cooldown", retry_after: issued.retryAfter }, 429);
+  if (issued.failed) return err("email_send_failed", 502);
+  return json({ ok: true, need_verify: true, expires_in: CODE_TTL_S });
+}
+
+// 找回密码：无论邮箱是否存在/是否已验证都返回 ok，只给已验证账号发码，
+// 防止用这个接口枚举注册邮箱。限流触发时也静默返回 ok（旧码仍有效）。
+async function authForgot(env, request) {
+  if (await rateLimitAuth(env, request)) return err("rate_limited", 429);
+  let body;
+  try { body = await readJson(request); } catch { return err("bad_json"); }
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  const user = isEmail(email) && !isDisposableEmail(email)
+    ? await getUserByEmail(env, email) : null;
+  if (user && user.email_verified) {
+    const issued = await issueCode(env, user, "reset");
+    if (issued.failed) console.error("forgot code email failed for user", user.id);
+  }
+  return json({ ok: true });
+}
+
+async function authReset(env, request) {
+  if (await rateLimitAuth(env, request)) return err("rate_limited", 429);
+  let body;
+  try { body = await readJson(request); } catch { return err("bad_json"); }
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  const newPassword = typeof body.new_password === "string" ? body.new_password : "";
+  if (newPassword.length < 8 || newPassword.length > 128)
+    return err("password_too_short");
+  const user = isEmail(email) ? await getUserByEmail(env, email) : null;
+  if (!user || !user.email_verified) return err("invalid_code");
+  const checked = await checkCode(env, user, "reset", body.code);
+  if (!checked.ok) return err(checked.error, checked.status);
+  const salt = hex(crypto.getRandomValues(new Uint8Array(16)));
+  const hash = await pbkdf2(newPassword, salt);
+  const tokenVersion = (user.token_version || 0) + 1;
+  await env.DB.prepare(
+    `UPDATE users SET pass_hash = ?1, salt = ?2, token_version = ?3,
+       reset_code_hash = NULL, reset_code_salt = NULL,
+       reset_expires_at = NULL, reset_attempts = 0
+     WHERE id = ?4`
+  ).bind(hash, salt, tokenVersion, user.id).run();
+  const fresh = { ...user, token_version: tokenVersion };
+  return json({
+    ok: true,
+    token: await signJwt(env, fresh),
+    user: { id: user.id, email: user.email },
+  });
 }
 
 async function authLogin(env, request) {
@@ -232,10 +574,11 @@ async function authLogin(env, request) {
   try { body = await readJson(request); } catch { return err("bad_json"); }
   const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   const password = typeof body.password === "string" ? body.password : "";
-  const user = await env.DB.prepare("SELECT * FROM users WHERE email = ?1").bind(email).first();
+  const user = await getUserByEmail(env, email);
   if (!user) return err("bad_credentials", 401);
   const hash = await pbkdf2(password, user.salt);
   if (!timingSafeEqual(hash, user.pass_hash)) return err("bad_credentials", 401);
+  if (!user.email_verified) return err("email_not_verified", 403);
   return json({
     ok: true,
     token: await signJwt(env, user),
@@ -435,6 +778,10 @@ export default {
 
       // 账号
       if (path === "/api/auth/register" && method === "POST") return await authRegister(env, request);
+      if (path === "/api/auth/verify" && method === "POST") return await authVerify(env, request);
+      if (path === "/api/auth/resend" && method === "POST") return await authResend(env, request);
+      if (path === "/api/auth/forgot" && method === "POST") return await authForgot(env, request);
+      if (path === "/api/auth/reset" && method === "POST") return await authReset(env, request);
       if (path === "/api/auth/login" && method === "POST") return await authLogin(env, request);
 
       // 用户端（Bearer JWT）
