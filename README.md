@@ -73,6 +73,15 @@ App 配网时填上 MQTT broker（Home Assistant）地址即可：每 60 秒往
 MQTT 自动发现，HA 里会自动出现对应传感器。串口每 5 秒打一行日志（115200，USB CDC）。
 没有 HA 就不填 MQTT（或关掉 MQTT 开关），BLE + 局域网 API 不受影响。
 
+### 远程访问（云端，不在家也能看）
+
+设备联网后每 60 秒把状态上报到云端后端 `https://bat.250886.xyz`、每 20 秒拉一次指令，
+App 登录账号后不在家也能看状态、改设置、清待报废标记，电量历史存云端出图表。
+添加设备时 App 经蓝牙读到设备身份（`device_id` + `device_secret`，只在近场暴露）
+并认领到账号；未认领前设备只是安静重试，不影响本地工作。
+不想用云端可在 App 设置里关 `cloud_enabled`，本地蓝牙/局域网/MQTT 不受影响。
+协议见 `docs/PROTOCOL.md` §4。注：云端 TLS 目前不校验证书，后续版本做证书固定（TODO）。
+
 ### 编译期默认配置（可选）
 
 复制 `include/config.example.h` 为 `include/config.h` 填 WiFi/MQTT，作为出厂默认；

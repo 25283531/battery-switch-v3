@@ -1,6 +1,7 @@
 #include "settings.h"
 
 #include <Preferences.h>
+#include <esp_system.h>
 
 static const char* kNs = "settings";
 
@@ -35,6 +36,18 @@ void SettingsStore::begin() {
   if (prefs.isKey("full_v")) s_.fullV = prefs.getFloat("full_v", s_.fullV);
   if (prefs.isKey("chg_min_v")) s_.chargeMinV = prefs.getFloat("chg_min_v", s_.chargeMinV);
   if (prefs.isKey("dwell_min")) s_.dwellMin = prefs.getUShort("dwell_min", s_.dwellMin);
+  if (prefs.isKey("cloud_en")) s_.cloudEnabled = prefs.getBool("cloud_en", s_.cloudEnabled);
+  if (prefs.isKey("cloud_url")) s_.cloudUrl = prefs.getString("cloud_url", s_.cloudUrl);
+  if (prefs.isKey("dev_secret")) s_.deviceSecret = prefs.getString("dev_secret", "");
+  if (s_.deviceSecret.length() != 32) {
+    // 首次开机生成设备密钥（32 位十六进制），存 NVS，恢复出厂后重新生成
+    char buf[33];
+    for (int i = 0; i < 32; i++) buf[i] = "0123456789abcdef"[esp_random() & 0xF];
+    buf[32] = '\0';
+    s_.deviceSecret = buf;
+    Preferences w;
+    if (w.begin(kNs, false)) { w.putString("dev_secret", s_.deviceSecret); w.end(); }
+  }
   prefs.end();
   s_.deviceName = sanitizeDeviceName(s_.deviceName);
 }
@@ -55,6 +68,9 @@ void SettingsStore::save() const {
   prefs.putFloat("full_v", s_.fullV);
   prefs.putFloat("chg_min_v", s_.chargeMinV);
   prefs.putUShort("dwell_min", s_.dwellMin);
+  prefs.putBool("cloud_en", s_.cloudEnabled);
+  prefs.putString("cloud_url", s_.cloudUrl);
+  prefs.putString("dev_secret", s_.deviceSecret);
   prefs.end();
 }
 

@@ -23,6 +23,8 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <ESPmDNS.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include <Preferences.h>
 #include <PubSubClient.h>
 #include <WiFi.h>
@@ -341,18 +343,41 @@ static String macString() {
   return String(buf);
 }
 
+// 云端设备身份：device_id = "bat-" + MAC 12 位十六进制；secret 见 settings（NVS）
+static String deviceId() {
+  String mac = macString();
+  mac.replace(":", "");
+  mac.toLowerCase();
+  return "bat-" + mac;
+}
+
 static bool wifiConfigured() { return cfg().wifiSsid.length() > 0; }
 static bool mqttConfigured() { return cfg().mqttEnabled && cfg().mqttHost.length() > 0; }
 
 static String buildInfoJson() {
   JsonDocument doc;
   doc["fw"] = kFwVersion;
+  doc["device_id"] = deviceId();
+  doc["device_secret"] = cfg().deviceSecret;  // 仅局域网/BLE 暴露；云端上报时后端忽略
+  // 本地日期（云端按日存历史用）；NTP 未同步为 null，后端跳过历史记录
+  time_t nowT = time(nullptr);
+  if (nowT > 1700000000) {
+    struct tm tmv;
+    localtime_r(&nowT, &tmv);
+    char dateBuf[11];
+    strftime(dateBuf, sizeof(dateBuf), "%Y-%m-%d", &tmv);
+    doc["date"] = dateBuf;
+  } else {
+    doc["date"] = nullptr;
+  }
   doc["mac"] = macString();
   bool wifi = WiFi.status() == WL_CONNECTED;
   doc["wifi"] = wifi;
   doc["ip"] = wifi ? WiFi.localIP().toString() : String("");
   doc["ssid"] = cfg().wifiSsid;
   doc["name"] = cfg().deviceName;
+  doc["device_id"] = deviceId();
+  doc["device_secret"] = cfg().deviceSecret;  // 仅 BLE 近场暴露，App 认领云端账号用
   String out;
   serializeJson(doc, out);
   return out;
@@ -485,6 +510,8 @@ static String buildSettingsJson() {
   doc["full_v"] = cfg().fullV;
   doc["charge_min_v"] = cfg().chargeMinV;
   doc["dwell_min"] = cfg().dwellMin;
+  doc["cloud_enabled"] = cfg().cloudEnabled;
+  doc["cloud_url"] = cfg().cloudUrl;
   String out;
   serializeJson(doc, out);
   return out;
@@ -532,6 +559,12 @@ static bool applySettingsJson(const String& body, String& err, bool isProvision)
   if (doc["dwell_min"].is<int>()) {
     int d = doc["dwell_min"].as<int>();
     s.dwellMin = (uint16_t)(d < 1 ? 1 : (d > 120 ? 120 : d));
+  }
+  if (doc["cloud_enabled"].is<bool>()) s.cloudEnabled = doc["cloud_enabled"].as<bool>();
+  if (doc["cloud_url"].is<const char*>()) {
+    String u = doc["cloud_url"].as<String>();
+    while (u.endsWith("/")) u.remove(u.length() - 1);
+    if (u.startsWith("http")) s.cloudUrl = u;
   }
   g_settingsStore.save();
   g_health.setThresholds(s.fullV, s.chargeMinV);
@@ -837,6 +870,101 @@ static void serviceBle() {
   }
 }
 
+// ---------- 云端远程访问（Cloudflare 后端，默认 https://bat.250886.xyz） ----------
+// 手机不在局域网也能看状态/改设置：设备每 60 秒上报完整状态、每 20 秒拉指令。
+// 认领流程：App 经 BLE/局域网读到 device_id + device_secret 后绑定到云端账号；
+// 未认领时后端回 403，设备安静重试（不快速循环），串口打日志。
+// 本地模式（BLE/局域网/MQTT）不依赖云端，cloud_enabled 可关。
+// TODO：TLS 目前 setInsecure() 不校验证书，后续做证书固定（pinning）。
+static uint32_t g_lastCloudStateMs = 0;
+static uint32_t g_lastCloudCmdMs = 0;
+static bool g_cloudUnclaimed = false;
+
+static int cloudRequest(const String& method, const String& path, const String& body,
+                        String* response) {
+  WiFiClientSecure client;
+  client.setInsecure();  // TODO 证书固定
+  client.setTimeout(5);
+  HTTPClient http;
+  http.setTimeout(3000);  // 短超时，绝不长时间堵主循环（充放电逻辑优先）
+  if (!http.begin(client, cfg().cloudUrl + path)) return -1;
+  http.addHeader("X-Device-Id", deviceId());
+  http.addHeader("X-Device-Secret", cfg().deviceSecret);
+  int code;
+  if (method == "POST") {
+    http.addHeader("Content-Type", "application/json");
+    code = http.POST(body);
+  } else {
+    code = http.GET();
+  }
+  if (response && code > 0) *response = http.getString();
+  http.end();
+  return code;
+}
+
+static void serviceCloud(uint32_t now) {
+  if (!cfg().cloudEnabled || WiFi.status() != WL_CONNECTED) return;
+
+  // 状态上报 60 秒一帧（与局域网 /api/state 同一 JSON，含 date 与今日电量）
+  if (now - g_lastCloudStateMs >= 60UL * 1000) {
+    g_lastCloudStateMs = now;
+    int code = cloudRequest("POST", "/api/device/state", buildFullStateJson(), nullptr);
+    if (code == 403) {
+      if (!g_cloudUnclaimed) Serial.println("[cloud] 403 unclaimed, waiting for app claim");
+      g_cloudUnclaimed = true;
+    } else if (code >= 200 && code < 300) {
+      g_cloudUnclaimed = false;
+    } else {
+      Serial.printf("[cloud] state post failed: %d\n", code);
+    }
+    return;  // 一次只发一个请求，指令下轮再拉
+  }
+
+  // 指令拉取 20 秒一次；未认领时降到 60 秒，安静等认领
+  uint32_t cmdInterval = g_cloudUnclaimed ? 60UL * 1000 : 20UL * 1000;
+  if (now - g_lastCloudCmdMs < cmdInterval) return;
+  g_lastCloudCmdMs = now;
+  String resp;
+  int code = cloudRequest("GET", "/api/device/commands", "", &resp);
+  if (code == 403) {
+    if (!g_cloudUnclaimed) Serial.println("[cloud] 403 unclaimed, waiting for app claim");
+    g_cloudUnclaimed = true;
+    return;
+  }
+  if (code < 200 || code >= 300) {
+    if (code > 0 || code < 0) Serial.printf("[cloud] commands get failed: %d\n", code);
+    return;
+  }
+  g_cloudUnclaimed = false;
+  JsonDocument doc;
+  if (deserializeJson(doc, resp) != DeserializationError::Ok) return;
+  JsonArray cmds = doc["commands"].as<JsonArray>();
+  if (cmds.isNull() || cmds.size() == 0) return;
+
+  JsonDocument ackDoc;
+  JsonArray ids = ackDoc["ids"].to<JsonArray>();
+  for (JsonObject c : cmds) {
+    String cmd = c["cmd"].as<String>();
+    String err;
+    bool ok = false;
+    if (cmd == "set_settings") {
+      String payload;
+      serializeJson(c["payload"], payload);
+      ok = applySettingsJson(payload, err, false);
+    } else {
+      // clear_scrap{pack} / clear_scrap_all / reboot / factory_reset 与本地命令同构
+      String payload;
+      serializeJson(c, payload);
+      ok = applyCommandJson(payload, err);
+    }
+    Serial.printf("[cloud] cmd %s -> %s\n", cmd.c_str(), ok ? "ok" : err.c_str());
+    if (!c["id"].isNull()) ids.add(c["id"]);
+  }
+  String ack;
+  serializeJson(ackDoc, ack);
+  cloudRequest("POST", "/api/device/ack", ack, nullptr);
+}
+
 // ---------- 主程序 ----------
 void setup() {
   Serial.begin(115200);
@@ -900,6 +1028,7 @@ void loop() {
   serviceBle();
   serviceBootButton(now);
   g_http.loop();
+  serviceCloud(now);
 
   if (now - lastCycleMs >= T_CYCLE_MS) {
     float dtSec = lastCycleMs ? (now - lastCycleMs) / 1000.0f : 0;

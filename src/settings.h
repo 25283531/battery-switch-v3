@@ -48,6 +48,9 @@ struct Settings {
   String mqttUser;
   String mqttPass;
   bool mqttEnabled = true;
+  bool cloudEnabled = true;  // 云端远程访问（bat.250886.xyz），App 可关
+  String cloudUrl = "https://bat.250886.xyz";
+  String deviceSecret;       // 首次开机随机生成存 NVS，App 认领设备用（只经 BLE/局域网暴露）
   String deviceName = "battery-switch";  // mDNS 名：<deviceName>.local
   // 阈值（DESIGN-v3.md §7 默认值，App 可改，改完立即生效）
   float adapterOnV = 10.5f;   // 最高组低于此持续 60s → 开适配器

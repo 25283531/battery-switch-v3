@@ -63,7 +63,8 @@ BLE 与 WiFi 共存，配完网不用断开蓝牙，近场看状态/改设置都
 ```json
 {"ssid":"HomeWiFi","pass_set":true,"mqtt_host":"192.168.1.10","mqtt_port":1883,
  "mqtt_user":"","mqtt_pass_set":false,"mqtt_enabled":true,"device_name":"battery-switch",
- "adapter_on_v":10.5,"adapter_off_v":11.4,"full_v":12.6,"charge_min_v":9.0,"dwell_min":15}
+ "adapter_on_v":10.5,"adapter_off_v":11.4,"full_v":12.6,"charge_min_v":9.0,"dwell_min":15,
+ "cloud_enabled":true,"cloud_url":"https://bat.250886.xyz"}
 ```
 
 写：同名字段的部分更新，只发改动的字段即可；`pass` / `mqtt_pass` 为明文字段名
@@ -95,7 +96,8 @@ BLE 与 WiFi 共存，配完网不用断开蓝牙，近场看状态/改设置都
 
 ```json
 {"fw":"1.1.0","mac":"AA:BB:CC:DD:EE:FF","wifi":true,"ip":"192.168.1.50",
- "ssid":"HomeWiFi","name":"battery-switch"}
+ "ssid":"HomeWiFi","name":"battery-switch",
+ "device_id":"bat-aabbccddeeff","device_secret":"0123456789abcdef0123456789abcdef"}
 ```
 
 未连 WiFi 时 `wifi:false`、`ip:""`。
@@ -155,3 +157,46 @@ WiFi 连上后可用，地址 `http://<device_name>.local/`（默认
 5. 设置优先级：NVS（App 写入）> `include/config.h`（编译期出厂默认）。
    BOOT 清 WiFi 后若 config.h 里有 SSID，重启会按出厂默认重连——
    用 App 配网的设备建议固件不带 config.h（官方产物即如此）。
+
+## 4. 云端远程访问（bat.250886.xyz）
+
+手机不在局域网时经云端看状态/改设置。本地模式（BLE/局域网/MQTT）不依赖云端，
+`cloud_enabled`（默认开）可在设置里关，`cloud_url` 默认 `https://bat.250886.xyz`。
+
+### 设备身份与认领
+
+- `device_id` = `bat-` + MAC 12 位十六进制小写（如 `bat-aabbccddeeff`）。
+- `device_secret` = 首次开机随机生成的 32 位十六进制，存 NVS，恢复出厂后重新生成。
+- 两者只经 **BLE info 特征**和**局域网 `/api/state`** 暴露（近场才能读到）。
+  App 配网/添加设备时读到后，把设备认领（claim）到用户云端账号；
+  未认领前云端对设备请求回 403，设备安静重试等待认领。
+
+### 设备 → 云端 API（设备主动请求，带身份头）
+
+所有请求带头 `X-Device-Id`、`X-Device-Secret`。
+
+| 方法 | 路径 | 周期 | 说明 |
+|---|---|---|---|
+| POST | `/api/device/state` | 60 秒 | body = 完整状态 JSON（同 `/api/state`，含 `date` 本地日期 `YYYY-MM-DD` 与今日发电/用电/适配器/电池 Wh，云端按日存历史；NTP 未同步时 `date:null`，云端跳过历史） |
+| GET | `/api/device/commands` | 20 秒 | 拉待执行指令，未认领（403）时降为 60 秒 |
+| POST | `/api/device/ack` | 执行后 | body `{"ids":[指令id,...]}` 确认已执行 |
+
+指令格式（GET 响应）：
+
+```json
+{"commands":[
+  {"id":123,"cmd":"set_settings","payload":{"adapter_on_v":10.8}},
+  {"id":124,"cmd":"clear_scrap","pack":3},
+  {"id":125,"cmd":"clear_scrap_all"},
+  {"id":126,"cmd":"reboot"},
+  {"id":127,"cmd":"factory_reset"}
+]}
+```
+
+`set_settings` 的 `payload` 即设置 JSON 部分更新（同 BLE/局域网 settings 写格式）；
+其余命令同 BLE command。设备执行后统一 ack 全部 id（执行失败也 ack 并打串口日志，
+避免毒指令反复下发）。
+
+> TLS 说明：设备端目前不校验证书（`setInsecure`），后续版本做证书固定。
+> 局域网 HTTP API 无鉴权，仅限家庭网络；云端通道靠 device_secret 鉴权，
+> secret 不要经 BLE/局域网之外的渠道传播。
