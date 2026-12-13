@@ -30,6 +30,8 @@ struct PackHealthInfo {
 class PackHealth {
  public:
   void begin();
+  // 阈值跟随设置（full_v / charge_min_v），App 改完立即生效
+  void setThresholds(float fullV, float faultV) { fullV_ = fullV; faultV_ = faultV; }
   bool isScrap(int packIdx) const { return info_[packIdx].scrap; }
   const PackHealthInfo& info(int packIdx) const { return info_[packIdx]; }
 
@@ -52,6 +54,8 @@ class PackHealth {
   };
   Persisted data_{};
   PackHealthInfo info_[kHealthPackCount];  // 与 data_.info 同步的工作副本
+  float fullV_ = 12.6f;
+  float faultV_ = 9.0f;
 
   // 充电会话（RAM，重启丢失可接受）
   int sessionPack_ = -1;

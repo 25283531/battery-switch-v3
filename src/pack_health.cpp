@@ -6,8 +6,6 @@
 static const uint32_t kMagic = 0x42535748;  // "BSWH"
 static const uint32_t kVersion = 1;
 
-static const float kVFull = 12.6f;
-static const float kVFault = 9.0f;
 static const float kVEmpty = 2.0f;
 static const uint32_t kFullCheckDelayMs = 2UL * 60 * 60 * 1000;   // 充满后 2 小时查跌幅
 static const float kFastFallDropV = 1.0f;                          // 跌幅绝对门槛
@@ -123,7 +121,7 @@ void PackHealth::update(float dtSec, const float voltages[kHealthPackCount],
   // (d) 欠压故障事件：进入 <9.0V 计一次，恢复到 >9.5V 后才允许再计
   for (int i = 0; i < kHealthPackCount; i++) {
     bool connected = voltages[i] >= kVEmpty;
-    if (connected && voltages[i] < kVFault && !inFault_[i]) {
+    if (connected && voltages[i] < faultV_ && !inFault_[i]) {
       inFault_[i] = true;
       info_[i].faultCount++;
       addStrike(i, "undervoltage");

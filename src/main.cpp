@@ -1,4 +1,6 @@
-// battery-switch-v3 固件（ESP32-S3 Super Mini）
+// battery-switch-v3 固件 v1.1.0（ESP32-S3 Super Mini）
+// v1.1.0：BLE 蓝牙配网 + 近场控制、局域网 HTTP API、设置存 NVS（App 可改阈值），
+//         无 Home Assistant 的家庭也能用安卓 App；协议见 docs/PROTOCOL.md。
 //
 // 硬件：5 组 3 串三元锂 + 1 路 12V 适配器，充放电分母线。
 //   放电：每路 LTC4412 理想二极管并联，电压最高自动供电，固件不切换、无断电空档。
@@ -19,35 +21,20 @@
 //           Q7 = 适配器 CTL（直连，高=关、低=开）。
 
 #include <Arduino.h>
-#include <WiFi.h>
+#include <ArduinoJson.h>
+#include <ESPmDNS.h>
+#include <Preferences.h>
 #include <PubSubClient.h>
+#include <WiFi.h>
 #include <time.h>
 
+#include "ble_service.h"
 #include "energy_stats.h"
+#include "http_api.h"
 #include "pack_health.h"
+#include "settings.h"
 
-// 本地凭证（include/config.h，已 gitignore）；没有该文件时 WiFi/MQTT 禁用，照常编译运行
-#if __has_include("config.h")
-#include "config.h"
-#endif
-#ifndef WIFI_SSID
-#define WIFI_SSID ""
-#define WIFI_PASSWORD ""
-#define MQTT_HOST ""
-#define MQTT_PORT 1883
-#define MQTT_USER ""
-#define MQTT_PASSWORD ""
-#define MQTT_TOPIC "battery_switch/state"
-#endif
-#ifndef MQTT_CMD_TOPIC
-#define MQTT_CMD_TOPIC "battery_switch/cmd"
-#endif
-#ifndef NTP_SERVER
-#define NTP_SERVER "pool.ntp.org"
-#endif
-#ifndef TZ_OFFSET_SEC
-#define TZ_OFFSET_SEC (8 * 3600)  // 中国时区 UTC+8，无夏令时
-#endif
+static const char* kFwVersion = "1.1.0";
 
 // ---------- 引脚 ----------
 static const int PIN_V_BAT_ADC   = 1;
@@ -59,15 +46,13 @@ static const int PIN_595_STCP    = 7;
 static const int PIN_MUX_S0      = 8;
 static const int PIN_MUX_S1      = 9;
 static const int PIN_MUX_S2      = 10;
+static const int PIN_BOOT_BUTTON = 0;   // Super Mini 板载 BOOT 键，长按 3 秒清 WiFi 配网
 
 static const int PACK_COUNT = 5;
 
-// ---------- 阈值（DESIGN-v3.md §7，3 串三元锂） ----------
-static const float V_FULL          = 12.6f;  // 充满，换下一组
-static const float V_FAULT_LOW     = 9.0f;   // 低于此不充、报故障（单节 <3.0V）
+// ---------- 阈值（DESIGN-v3.md §7 默认值，存 NVS，App 可改、立即生效） ----------
+// adapter_on_v=10.5 adapter_off_v=11.4 full_v=12.6 charge_min_v=9.0 dwell_min=15
 static const float V_EMPTY         = 2.0f;   // 低于此视为该路没接电池
-static const float V_ADAPTER_ON    = 10.5f;  // 最高组低于此持续 60s → 开适配器
-static const float V_ADAPTER_OFF   = 11.4f;  // 任一组高于此持续 5min → 关适配器
 static const float V_SOLAR_PRESENT = 10.5f;  // CHARGE_BUS 高于此视为有太阳能
 static const float I_CHARGE_OK     = 1.0f;   // 充电电流 >1A 视为真在充
 static const float I_CHARGE_MIN    = 0.5f;   // <0.5A 持续 10min 退出充电
@@ -75,7 +60,6 @@ static const float V_SWITCH_LEAD   = 0.5f;   // 充电组追上第二低组 +0.5
 
 static const uint32_t T_ADAPTER_ON_MS   = 60UL * 1000;        // 60 秒
 static const uint32_t T_ADAPTER_OFF_MS  = 5UL * 60 * 1000;    // 5 分钟
-static const uint32_t T_CHARGE_DWELL_MS = 15UL * 60 * 1000;   // 每组最短保持 15 分钟
 static const uint32_t T_LOW_CURRENT_MS  = 10UL * 60 * 1000;   // 低电流退出 10 分钟
 static const uint32_t T_REENTRY_WAIT_MS = 10UL * 60 * 1000;   // 低电流退出后冷却 10 分钟再试
 static const uint32_t T_RELAY_DEAD_MS   = 100;                // 换组死区：先断后合
@@ -116,6 +100,13 @@ static bool     g_bootDecided    = false;  // 开机首次适配器决策已做
 
 static EnergyStats g_energy;   // 电量统计（日/周/月/年，NVS 持久化）
 static PackHealth  g_health;   // 电池报废预警（计次/待报废标记，NVS 持久化）
+static SettingsStore g_settingsStore;  // 设置（NVS，优先于 config.h 出厂默认）
+static BleService g_ble;               // BLE 配网 + 近场控制
+static HttpApi g_http;                 // 局域网 HTTP API
+static String g_bleName;               // BatterySwitch-XXXX
+static bool g_wifiWasConnected = false;
+static bool g_bleWasConnected = false;
+static const Settings& cfg() { return g_settingsStore.get(); }
 
 // ---------- 74HC595 ----------
 // 状态字节：bit0-4 = K1-K5 线圈，bit5/6 空闲恒 0，bit7 = 适配器 CTL（1=关，0=开）
@@ -173,9 +164,9 @@ static void sampleAll() {
 
 // ---------- 电池组判断 ----------
 static bool packConnected(int i) { return g_m.bat[i] >= V_EMPTY; }
-static bool packFault(int i)     { return packConnected(i) && g_m.bat[i] < V_FAULT_LOW; }
+static bool packFault(int i)     { return packConnected(i) && g_m.bat[i] < cfg().chargeMinV; }
 // 待报废的组退出充电选择（不再继续"煮"坏电池；放电是硬件行为，不受影响）
-static bool packEligible(int i)  { return g_m.bat[i] >= V_FAULT_LOW && g_m.bat[i] < V_FULL && !g_health.isScrap(i); }
+static bool packEligible(int i)  { return g_m.bat[i] >= cfg().chargeMinV && g_m.bat[i] < cfg().fullV && !g_health.isScrap(i); }
 
 static int highestPack() {  // 放电实际由理想二极管自动选最高组，这里只用于上报/适配器逻辑
   int best = 0;
@@ -217,7 +208,7 @@ static void requestChargePack(int pack, uint32_t now) {
   if (pack == g_chargingPack && g_pendingPack < 0) return;
   if (g_chargingPack > 0) {
     int cur = g_chargingPack - 1;
-    g_health.onChargeEnd(cur, g_m.bat[cur] >= V_FULL, g_m.bat);
+    g_health.onChargeEnd(cur, g_m.bat[cur] >= cfg().fullV, g_m.bat);
   }
   g_chargingPack = 0;               // 先全部断开
   g_pendingPack = pack;             // 0 表示只断不开
@@ -243,19 +234,19 @@ static void servicePendingRelay(uint32_t now) {
 static void adapterLogic(uint32_t now) {
   float hi = highestVoltage();
   bool anyHigh = false;
-  for (int i = 0; i < PACK_COUNT; i++) if (packConnected(i) && g_m.bat[i] > V_ADAPTER_OFF) anyHigh = true;
+  for (int i = 0; i < PACK_COUNT; i++) if (packConnected(i) && g_m.bat[i] > cfg().adapterOffV) anyHigh = true;
 
   if (!g_bootDecided) {
     // 开机首次决策：已读完全部电压。电池健康（最高组 >11.4V）立即关适配器，
     // 否则保持冷启动默认导通，之后走迟滞计时。
     g_bootDecided = true;
-    g_adapterOn = !(hi > V_ADAPTER_OFF);
+    g_adapterOn = !(hi > cfg().adapterOffV);
     applyOutputs();
     return;
   }
 
   if (!g_adapterOn) {
-    if (hi < V_ADAPTER_ON) {
+    if (hi < cfg().adapterOnV) {
       if (g_lowSinceMs == 0) g_lowSinceMs = now;
       if (now - g_lowSinceMs >= T_ADAPTER_ON_MS) {
         g_adapterOn = true;
@@ -303,7 +294,7 @@ static void chargeLogic(uint32_t now) {
     return;
   }
   // 充满：换下一组（不受 dwell 限制）
-  if (g_m.bat[cur] >= V_FULL) {
+  if (g_m.bat[cur] >= cfg().fullV) {
     int next = lowestEligiblePack(g_chargingPack);
     requestChargePack(next, now);
     return;
@@ -328,13 +319,304 @@ static void chargeLogic(uint32_t now) {
     }
   }
   // 保持满 15 分钟且已追上第二低组 +0.5V：提前换组，让电量更均衡
-  if (dwell >= T_CHARGE_DWELL_MS) {
+  if (dwell >= (uint32_t)cfg().dwellMin * 60UL * 1000UL) {
     float second = secondLowestEligibleVoltage(g_chargingPack);
     if (second < 1e8f && g_m.bat[cur] >= second + V_SWITCH_LEAD) {
       int next = lowestEligiblePack(g_chargingPack);
       if (next > 0) requestChargePack(next, now);
     }
   }
+}
+
+static const char* modeString();  // 前向声明（定义在上报段）
+
+// ---------- JSON 构建 / 设置与命令处理（BLE、HTTP、MQTT 共用，协议见 docs/PROTOCOL.md） ----------
+static String macString() {
+  uint64_t mac = ESP.getEfuseMac();
+  char buf[18];
+  snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+           (unsigned)(mac >> 40) & 0xFF, (unsigned)(mac >> 32) & 0xFF,
+           (unsigned)(mac >> 24) & 0xFF, (unsigned)(mac >> 16) & 0xFF,
+           (unsigned)(mac >> 8) & 0xFF, (unsigned)mac & 0xFF);
+  return String(buf);
+}
+
+static bool wifiConfigured() { return cfg().wifiSsid.length() > 0; }
+static bool mqttConfigured() { return cfg().mqttEnabled && cfg().mqttHost.length() > 0; }
+
+static String buildInfoJson() {
+  JsonDocument doc;
+  doc["fw"] = kFwVersion;
+  doc["mac"] = macString();
+  bool wifi = WiFi.status() == WL_CONNECTED;
+  doc["wifi"] = wifi;
+  doc["ip"] = wifi ? WiFi.localIP().toString() : String("");
+  doc["ssid"] = cfg().wifiSsid;
+  doc["name"] = cfg().deviceName;
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+// BLE 紧凑状态（<450 字节，5 秒 notify 一次）
+static String buildBleStateJson() {
+  JsonDocument doc;
+  JsonArray bat = doc["bat"].to<JsonArray>();
+  for (int i = 0; i < PACK_COUNT; i++) bat.add(roundf(g_m.bat[i] * 100) / 100.0f);
+  doc["adapter_v"] = roundf(g_m.adapterV * 100) / 100.0f;
+  doc["adapter_on"] = g_adapterOn;
+  doc["charging"] = g_chargingPack;
+  doc["highest"] = highestPack();
+  doc["charge_a"] = roundf(g_m.chargeA * 100) / 100.0f;
+  doc["discharge_a"] = roundf(g_m.dischargeA * 100) / 100.0f;
+  doc["load_v"] = roundf(g_m.loadBusV * 100) / 100.0f;
+  doc["charge_v"] = roundf(g_m.chargeBusV * 100) / 100.0f;
+  doc["mode"] = modeString();
+  const EnergySnapshot& e = g_energy.snapshot();
+  doc["solar_today_wh"] = roundf(e.day.solarWh * 10) / 10.0f;
+  doc["load_today_wh"] = roundf(e.day.loadWh * 10) / 10.0f;
+  JsonArray scrap = doc["scrap"].to<JsonArray>();
+  for (int i = 0; i < PACK_COUNT; i++) scrap.add(g_health.isScrap(i));
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+static void addPeriod(JsonObject obj, const PeriodAgg& p) {
+  obj["solar_wh"] = round(p.solarWh * 10) / 10.0;
+  obj["load_wh"] = round(p.loadWh * 10) / 10.0;
+  obj["adapter_wh"] = round(p.adapterWh * 10) / 10.0;
+  obj["battery_wh"] = round(p.batteryWh * 10) / 10.0;
+  obj["solar_share_pct"] = roundf(EnergyStats::solarSharePct(p) * 10) / 10.0f;
+  obj["adapter_share_pct"] = roundf(EnergyStats::adapterSharePct(p) * 10) / 10.0f;
+}
+
+// 完整状态：MQTT 上报与 GET /api/state 共用（扁平字段供 HA 模板，energy 嵌套供 App）
+static String buildFullStateJson() {
+  JsonDocument doc;
+  for (int i = 0; i < PACK_COUNT; i++) {
+    char key[10];
+    snprintf(key, sizeof(key), "bat%d_v", i + 1);
+    doc[key] = roundf(g_m.bat[i] * 100) / 100.0f;
+    snprintf(key, sizeof(key), "scrap%d", i + 1);
+    doc[key] = g_health.isScrap(i) ? "true" : "false";  // HA binary_sensor 模板按字符串匹配
+  }
+  doc["adapter_v"] = roundf(g_m.adapterV * 100) / 100.0f;
+  doc["adapter_on"] = g_adapterOn;
+  doc["charging_pack"] = g_chargingPack;
+  doc["highest_pack"] = highestPack();
+  doc["charge_a"] = roundf(g_m.chargeA * 100) / 100.0f;
+  doc["discharge_a"] = roundf(g_m.dischargeA * 100) / 100.0f;
+  doc["load_bus_v"] = roundf(g_m.loadBusV * 100) / 100.0f;
+  doc["charge_bus_v"] = roundf(g_m.chargeBusV * 100) / 100.0f;
+  doc["mode"] = modeString();
+  String faults;
+  for (int i = 0; i < PACK_COUNT; i++) {
+    if (packFault(i)) {
+      if (faults.length()) faults += ",";
+      faults += "BAT";
+      faults += String(i + 1);
+    }
+  }
+  doc["faults"] = faults;
+  const EnergySnapshot& e = g_energy.snapshot();
+  doc["time_source"] = e.timeValid ? "ntp" : "none";
+  doc["fw"] = kFwVersion;
+  doc["solar_total_kwh"] = round(e.solarTotalWh) / 1000.0;
+  doc["load_total_kwh"] = round(e.loadTotalWh) / 1000.0;
+  doc["adapter_total_kwh"] = round(e.adapterTotalWh) / 1000.0;
+  doc["solar_today_wh"] = round(e.day.solarWh * 10) / 10.0;
+  doc["load_today_wh"] = round(e.day.loadWh * 10) / 10.0;
+  doc["adapter_today_wh"] = round(e.day.adapterWh * 10) / 10.0;
+  doc["battery_today_wh"] = round(e.day.batteryWh * 10) / 10.0;
+  doc["solar_yesterday_wh"] = round(e.lastDay.solarWh * 10) / 10.0;
+  doc["load_yesterday_wh"] = round(e.lastDay.loadWh * 10) / 10.0;
+  doc["solar_week_wh"] = round(e.week.solarWh * 10) / 10.0;
+  doc["load_week_wh"] = round(e.week.loadWh * 10) / 10.0;
+  doc["solar_month_wh"] = round(e.month.solarWh * 10) / 10.0;
+  doc["load_month_wh"] = round(e.month.loadWh * 10) / 10.0;
+  doc["solar_year_wh"] = round(e.year.solarWh * 10) / 10.0;
+  doc["load_year_wh"] = round(e.year.loadWh * 10) / 10.0;
+  doc["solar_share_day_pct"] = roundf(EnergyStats::solarSharePct(e.day) * 10) / 10.0f;
+  doc["adapter_share_day_pct"] = roundf(EnergyStats::adapterSharePct(e.day) * 10) / 10.0f;
+  doc["solar_share_week_pct"] = roundf(EnergyStats::solarSharePct(e.week) * 10) / 10.0f;
+  doc["adapter_share_week_pct"] = roundf(EnergyStats::adapterSharePct(e.week) * 10) / 10.0f;
+  doc["solar_share_month_pct"] = roundf(EnergyStats::solarSharePct(e.month) * 10) / 10.0f;
+  doc["adapter_share_month_pct"] = roundf(EnergyStats::adapterSharePct(e.month) * 10) / 10.0f;
+  doc["solar_share_year_pct"] = roundf(EnergyStats::solarSharePct(e.year) * 10) / 10.0f;
+  doc["adapter_share_year_pct"] = roundf(EnergyStats::adapterSharePct(e.year) * 10) / 10.0f;
+  JsonObject energy = doc["energy"].to<JsonObject>();
+  addPeriod(energy["day"].to<JsonObject>(), e.day);
+  addPeriod(energy["last_day"].to<JsonObject>(), e.lastDay);
+  addPeriod(energy["week"].to<JsonObject>(), e.week);
+  addPeriod(energy["last_week"].to<JsonObject>(), e.lastWeek);
+  addPeriod(energy["month"].to<JsonObject>(), e.month);
+  addPeriod(energy["last_month"].to<JsonObject>(), e.lastMonth);
+  addPeriod(energy["year"].to<JsonObject>(), e.year);
+  addPeriod(energy["last_year"].to<JsonObject>(), e.lastYear);
+  JsonArray health = doc["health"].to<JsonArray>();
+  for (int i = 0; i < PACK_COUNT; i++) {
+    const PackHealthInfo& h = g_health.info(i);
+    JsonObject o = health.add<JsonObject>();
+    o["pack"] = i + 1;
+    o["strikes"] = h.strikes;
+    o["scrap"] = h.scrap;
+    o["faults"] = h.faultCount;
+    o["reason"] = h.reason;
+  }
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+// 设置 JSON（读）：密码永不回传，只给 pass_set 标记
+static String buildSettingsJson() {
+  JsonDocument doc;
+  doc["ssid"] = cfg().wifiSsid;
+  doc["pass_set"] = cfg().wifiPass.length() > 0;
+  doc["mqtt_host"] = cfg().mqttHost;
+  doc["mqtt_port"] = cfg().mqttPort;
+  doc["mqtt_user"] = cfg().mqttUser;
+  doc["mqtt_pass_set"] = cfg().mqttPass.length() > 0;
+  doc["mqtt_enabled"] = cfg().mqttEnabled;
+  doc["device_name"] = cfg().deviceName;
+  doc["adapter_on_v"] = cfg().adapterOnV;
+  doc["adapter_off_v"] = cfg().adapterOffV;
+  doc["full_v"] = cfg().fullV;
+  doc["charge_min_v"] = cfg().chargeMinV;
+  doc["dwell_min"] = cfg().dwellMin;
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+static void startWifi();  // 前向声明（定义在网络服务段）
+
+// 应用设置 JSON（BLE 设置特征 / HTTP POST /api/settings / BLE 配网共用）。
+// 字段全部可选，只更新出现的；阈值做合理范围钳制。isProvision 时 ssid 必填。
+static bool applySettingsJson(const String& body, String& err, bool isProvision) {
+  JsonDocument doc;
+  if (deserializeJson(doc, body) != DeserializationError::Ok || !doc.is<JsonObject>()) {
+    err = "invalid json";
+    return false;
+  }
+  Settings& s = g_settingsStore.get();
+  bool wifiChanged = false;
+  bool nameChanged = false;
+  if (doc["ssid"].is<const char*>()) {
+    s.wifiSsid = doc["ssid"].as<String>();
+    wifiChanged = true;
+  } else if (isProvision) {
+    err = "ssid required";
+    return false;
+  }
+  if (doc["pass"].is<const char*>()) { s.wifiPass = doc["pass"].as<String>(); wifiChanged = true; }
+  if (doc["mqtt_host"].is<const char*>()) s.mqttHost = doc["mqtt_host"].as<String>();
+  if (doc["mqtt_port"].is<int>()) {
+    int p = doc["mqtt_port"].as<int>();
+    if (p > 0 && p < 65536) s.mqttPort = (uint16_t)p;
+  }
+  if (doc["mqtt_user"].is<const char*>()) s.mqttUser = doc["mqtt_user"].as<String>();
+  if (doc["mqtt_pass"].is<const char*>()) s.mqttPass = doc["mqtt_pass"].as<String>();
+  if (doc["mqtt_enabled"].is<bool>()) s.mqttEnabled = doc["mqtt_enabled"].as<bool>();
+  if (doc["device_name"].is<const char*>()) {
+    String n = sanitizeDeviceName(doc["device_name"].as<String>());
+    if (n != s.deviceName) { s.deviceName = n; nameChanged = true; }
+  }
+  auto clampF = [](float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); };
+  if (doc["adapter_on_v"].is<float>()) s.adapterOnV = clampF(doc["adapter_on_v"].as<float>(), 9.0f, 12.0f);
+  if (doc["adapter_off_v"].is<float>()) s.adapterOffV = clampF(doc["adapter_off_v"].as<float>(), 10.0f, 13.0f);
+  if (s.adapterOffV <= s.adapterOnV) s.adapterOffV = s.adapterOnV + 0.5f;  // 迟滞必须成立
+  if (doc["full_v"].is<float>()) s.fullV = clampF(doc["full_v"].as<float>(), 11.0f, 13.0f);
+  if (doc["charge_min_v"].is<float>()) s.chargeMinV = clampF(doc["charge_min_v"].as<float>(), 8.0f, 11.0f);
+  if (doc["dwell_min"].is<int>()) {
+    int d = doc["dwell_min"].as<int>();
+    s.dwellMin = (uint16_t)(d < 1 ? 1 : (d > 120 ? 120 : d));
+  }
+  g_settingsStore.save();
+  g_health.setThresholds(s.fullV, s.chargeMinV);
+  Serial.printf("[settings] applied (provision=%d wifiChanged=%d nameChanged=%d)\n",
+                isProvision, wifiChanged, nameChanged);
+  if (wifiChanged || isProvision) startWifi();  // 重新连 WiFi（新凭证/新网络）
+  if (nameChanged && WiFi.status() == WL_CONNECTED) {
+    MDNS.end();
+    MDNS.begin(s.deviceName.c_str());
+  }
+  g_ble.setSettingsValue(buildSettingsJson());
+  g_ble.notifyInfo(buildInfoJson());
+  return true;
+}
+
+// 命令 JSON（BLE 命令特征 / HTTP POST /api/cmd 共用）
+static bool applyCommandJson(const String& body, String& err) {
+  JsonDocument doc;
+  if (deserializeJson(doc, body) != DeserializationError::Ok) {
+    err = "invalid json";
+    return false;
+  }
+  String cmd = doc["cmd"].as<String>();
+  Serial.printf("[cmd] %s\n", cmd.c_str());
+  if (cmd == "clear_scrap") {
+    int pack = doc["pack"].as<int>();
+    if (pack < 1 || pack > PACK_COUNT) { err = "pack 1-5"; return false; }
+    g_health.clearScrap(pack - 1);
+    return true;
+  }
+  if (cmd == "clear_scrap_all") {
+    g_health.clearScrap(-1);
+    return true;
+  }
+  if (cmd == "reboot") {
+    delay(200);
+    ESP.restart();
+    return true;
+  }
+  if (cmd == "factory_reset") {
+    // 清设置 + 电量 + 健康，重启进配网模式
+    g_settingsStore.factoryReset();
+    const char* namespaces[] = {"energy", "health"};
+    for (const char* ns : namespaces) {
+      Preferences prefs;
+      if (prefs.begin(ns, false)) { prefs.clear(); prefs.end(); }
+    }
+    delay(200);
+    ESP.restart();
+    return true;
+  }
+  err = "unknown cmd";
+  return false;
+}
+
+// 简单中文状态页（浏览器打开 http://<device_name>.local/）
+static String buildStatusPage() {
+  const EnergySnapshot& e = g_energy.snapshot();
+  String h = "<!DOCTYPE html><html lang=\"zh\"><head><meta charset=\"utf-8\">"
+             "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+             "<meta http-equiv=\"refresh\" content=\"10\"><title>电池切换板</title>"
+             "<style>body{font-family:sans-serif;margin:16px;line-height:1.7}"
+             "table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 10px}"
+             ".bad{color:#c00;font-weight:bold}</style></head><body>";
+  h += "<h2>多路电池切换板</h2><p>模式：" + String(modeString()) +
+       "　适配器：" + (g_adapterOn ? "开" : "关") +
+       "　充电组：" + (g_chargingPack ? String(g_chargingPack) : String("无")) +
+       "　最高组：" + String(highestPack()) + "</p>";
+  h += "<table><tr><th>电池组</th><th>电压</th><th>状态</th></tr>";
+  for (int i = 0; i < PACK_COUNT; i++) {
+    h += "<tr><td>BAT" + String(i + 1) + "</td><td>" + String(g_m.bat[i], 2) + " V</td><td>";
+    if (g_health.isScrap(i)) h += "<span class=\"bad\">待报废</span>";
+    else if (packFault(i)) h += "<span class=\"bad\">故障（电压过低）</span>";
+    else if (g_chargingPack == i + 1) h += "充电中";
+    else h += "正常";
+    h += "</td></tr>";
+  }
+  h += "</table><p>负载母线 " + String(g_m.loadBusV, 2) + " V，放电 " +
+       String(g_m.dischargeA, 2) + " A<br>充电母线 " + String(g_m.chargeBusV, 2) +
+       " V，充电 " + String(g_m.chargeA, 2) + " A<br>今日发电 " +
+       String(e.day.solarWh, 0) + " Wh，今日用电 " + String(e.day.loadWh, 0) +
+       " Wh，适配器占比 " + String(EnergyStats::adapterSharePct(e.day), 0) +
+       "%</p><p>固件 v" + String(kFwVersion) + "，设备名 " + cfg().deviceName +
+       "（" + cfg().deviceName + ".local）</p></body></html>";
+  return h;
 }
 
 // ---------- 上报 ----------
@@ -365,7 +647,6 @@ static PubSubClient g_mqtt(g_wifiClient);
 static uint32_t g_lastMqttRetryMs = 0;
 static bool g_discoverySent = false;
 
-static bool wifiConfigured() { return strlen(WIFI_SSID) > 0 && strlen(MQTT_HOST) > 0; }
 
 static void publishDiscovery() {
   // Home Assistant MQTT 自动发现：几个主要传感器，指向同一状态主题
@@ -444,58 +725,8 @@ static void publishDiscovery() {
 }
 
 static void publishState() {
-  char faults[64] = "";
-  size_t off = 0;
-  for (int i = 0; i < PACK_COUNT; i++) {
-    if (packFault(i)) off += snprintf(faults + off, sizeof(faults) - off, "%sBAT%d", off ? "," : "", i + 1);
-  }
-  const EnergySnapshot& e = g_energy.snapshot();
-  char health[320] = "";
-  off = 0;
-  for (int i = 0; i < PACK_COUNT; i++) {
-    const PackHealthInfo& h = g_health.info(i);
-    off += snprintf(health + off, sizeof(health) - off,
-                    "%s{\"pack\":%d,\"strikes\":%u,\"scrap\":%s,\"faults\":%u,\"reason\":\"%s\"}",
-                    off ? "," : "", i + 1, h.strikes, h.scrap ? "true" : "false",
-                    h.faultCount, h.reason);
-  }
-  char payload[1600];
-  snprintf(payload, sizeof(payload),
-           "{\"bat1_v\":%.2f,\"bat2_v\":%.2f,\"bat3_v\":%.2f,\"bat4_v\":%.2f,\"bat5_v\":%.2f,"
-           "\"adapter_v\":%.2f,\"adapter_on\":%s,\"charging_pack\":%d,\"highest_pack\":%d,"
-           "\"charge_a\":%.2f,\"discharge_a\":%.2f,\"load_bus_v\":%.2f,\"charge_bus_v\":%.2f,"
-           "\"mode\":\"%s\",\"faults\":\"%s\",\"time_source\":\"%s\","
-           "\"solar_total_kwh\":%.3f,\"load_total_kwh\":%.3f,\"adapter_total_kwh\":%.3f,"
-           "\"solar_today_wh\":%.1f,\"load_today_wh\":%.1f,\"adapter_today_wh\":%.1f,\"battery_today_wh\":%.1f,"
-           "\"solar_yesterday_wh\":%.1f,\"load_yesterday_wh\":%.1f,"
-           "\"solar_week_wh\":%.1f,\"load_week_wh\":%.1f,"
-           "\"solar_month_wh\":%.1f,\"load_month_wh\":%.1f,"
-           "\"solar_year_wh\":%.1f,\"load_year_wh\":%.1f,"
-           "\"solar_share_day_pct\":%.1f,\"adapter_share_day_pct\":%.1f,"
-           "\"solar_share_week_pct\":%.1f,\"adapter_share_week_pct\":%.1f,"
-           "\"solar_share_month_pct\":%.1f,\"adapter_share_month_pct\":%.1f,"
-           "\"solar_share_year_pct\":%.1f,\"adapter_share_year_pct\":%.1f,"
-           "\"scrap1\":%s,\"scrap2\":%s,\"scrap3\":%s,\"scrap4\":%s,\"scrap5\":%s,"
-           "\"health\":[%s]}",
-           g_m.bat[0], g_m.bat[1], g_m.bat[2], g_m.bat[3], g_m.bat[4],
-           g_m.adapterV, g_adapterOn ? "true" : "false", g_chargingPack, highestPack(),
-           g_m.chargeA, g_m.dischargeA, g_m.loadBusV, g_m.chargeBusV,
-           modeString(), faults, e.timeValid ? "ntp" : "none",
-           e.solarTotalWh / 1000.0, e.loadTotalWh / 1000.0, e.adapterTotalWh / 1000.0,
-           e.day.solarWh, e.day.loadWh, e.day.adapterWh, e.day.batteryWh,
-           e.lastDay.solarWh, e.lastDay.loadWh,
-           e.week.solarWh, e.week.loadWh,
-           e.month.solarWh, e.month.loadWh,
-           e.year.solarWh, e.year.loadWh,
-           EnergyStats::solarSharePct(e.day), EnergyStats::adapterSharePct(e.day),
-           EnergyStats::solarSharePct(e.week), EnergyStats::adapterSharePct(e.week),
-           EnergyStats::solarSharePct(e.month), EnergyStats::adapterSharePct(e.month),
-           EnergyStats::solarSharePct(e.year), EnergyStats::adapterSharePct(e.year),
-           g_health.isScrap(0) ? "true" : "false", g_health.isScrap(1) ? "true" : "false",
-           g_health.isScrap(2) ? "true" : "false", g_health.isScrap(3) ? "true" : "false",
-           g_health.isScrap(4) ? "true" : "false",
-           health);
-  g_mqtt.publish(MQTT_TOPIC, payload, true);
+  String payload = buildFullStateJson();
+  g_mqtt.publish(MQTT_TOPIC, payload.c_str(), true);
 }
 
 // MQTT 命令：clear_scrap:N（N=1-5）/ clear_scrap:all 清除待报废标记
@@ -513,25 +744,52 @@ static void mqttCallback(char* topic, byte* payload, unsigned int length) {
   }
 }
 
-static void serviceMqtt(uint32_t now) {
+// 按当前设置（重）连 WiFi；无 SSID 时保持配网模式（BLE 广播，逻辑独立运行）
+static void startWifi() {
+  if (!wifiConfigured()) {
+    WiFi.disconnect(true);
+    Serial.println("[wifi] no ssid configured, provisioning mode (BLE)");
+    return;
+  }
+  WiFi.mode(WIFI_STA);
+  WiFi.persistent(false);  // 凭证只存我们的 NVS 设置，不存 WiFi 栈
+  WiFi.begin(cfg().wifiSsid.c_str(), cfg().wifiPass.c_str());
+  Serial.printf("[wifi] connecting to %s\n", cfg().wifiSsid.c_str());
+}
+
+static void serviceNetwork(uint32_t now) {
+  bool connected = WiFi.status() == WL_CONNECTED;
+  if (connected && !g_wifiWasConnected) {
+    Serial.printf("[wifi] connected, ip %s\n", WiFi.localIP().toString().c_str());
+    configTime(TZ_OFFSET_SEC, 0, NTP_SERVER);  // 电量分期靠本地时间
+    MDNS.end();
+    if (MDNS.begin(cfg().deviceName.c_str())) {
+      MDNS.addService("http", "tcp", 80);
+      Serial.printf("[mdns] http://%s.local/\n", cfg().deviceName.c_str());
+    }
+    g_ble.notifyInfo(buildInfoJson());
+  }
+  g_wifiWasConnected = connected;
+
   if (!wifiConfigured()) return;
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!connected) {
     if (now - g_lastMqttRetryMs >= 5000) {
       g_lastMqttRetryMs = now;
-      WiFi.mode(WIFI_STA);
-      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+      startWifi();
     }
     return;
   }
+  if (!mqttConfigured()) return;  // 无 HA 家庭：只走 BLE + 局域网 API
   if (!g_mqtt.connected()) {
     if (now - g_lastMqttRetryMs >= 5000) {
       g_lastMqttRetryMs = now;
-      g_mqtt.setServer(MQTT_HOST, MQTT_PORT);
-      g_mqtt.setBufferSize(1792);  // 默认 256 不够装发现/状态 JSON
+      g_mqtt.setServer(cfg().mqttHost.c_str(), cfg().mqttPort);
+      g_mqtt.setBufferSize(4096);  // 完整状态 JSON 约 2KB
       g_mqtt.setCallback(mqttCallback);
-      bool ok = (strlen(MQTT_USER) > 0)
-                    ? g_mqtt.connect("battery-switch-v3", MQTT_USER, MQTT_PASSWORD)
-                    : g_mqtt.connect("battery-switch-v3");
+      String clientId = cfg().deviceName + "-" + g_bleName.substring(g_bleName.length() - 4);
+      bool ok = cfg().mqttUser.length() > 0
+                    ? g_mqtt.connect(clientId.c_str(), cfg().mqttUser.c_str(), cfg().mqttPass.c_str())
+                    : g_mqtt.connect(clientId.c_str());
       if (ok) {
         g_mqtt.subscribe(MQTT_CMD_TOPIC);
         if (!g_discoverySent) publishDiscovery();
@@ -540,6 +798,43 @@ static void serviceMqtt(uint32_t now) {
     return;
   }
   g_mqtt.loop();
+}
+
+// BOOT 键长按 3 秒：清 WiFi 凭证，重启进蓝牙配网（其余设置保留）
+static void serviceBootButton(uint32_t now) {
+  static uint32_t pressStartMs = 0;
+  if (digitalRead(PIN_BOOT_BUTTON) == LOW) {
+    if (pressStartMs == 0) pressStartMs = now;
+    if (now - pressStartMs >= 3000) {
+      Serial.println("[boot] long press: clear wifi, reboot to provisioning");
+      g_settingsStore.clearWifi();
+      delay(200);
+      ESP.restart();
+    }
+  } else {
+    pressStartMs = 0;
+  }
+}
+
+// BLE 写请求处理（配网/设置/命令）+ 连接边沿推送 info/settings
+static void serviceBle() {
+  bool connected = g_ble.connected();
+  if (connected && !g_bleWasConnected) {
+    g_ble.notifyInfo(buildInfoJson());
+    g_ble.setSettingsValue(buildSettingsJson());
+    g_ble.notifyState(buildBleStateJson());
+  }
+  g_bleWasConnected = connected;
+  String body, err;
+  if (g_ble.takeProvision(body)) {
+    if (!applySettingsJson(body, err, true)) Serial.printf("[ble] provision rejected: %s\n", err.c_str());
+  }
+  if (g_ble.takeSettings(body)) {
+    if (!applySettingsJson(body, err, false)) Serial.printf("[ble] settings rejected: %s\n", err.c_str());
+  }
+  if (g_ble.takeCommand(body)) {
+    if (!applyCommandJson(body, err)) Serial.printf("[ble] cmd rejected: %s\n", err.c_str());
+  }
 }
 
 // ---------- 主程序 ----------
@@ -552,6 +847,7 @@ void setup() {
   pinMode(PIN_MUX_S0, OUTPUT);
   pinMode(PIN_MUX_S1, OUTPUT);
   pinMode(PIN_MUX_S2, OUTPUT);
+  pinMode(PIN_BOOT_BUTTON, INPUT_PULLUP);
 
   // 上电第一件事：移出安全态（继电器全断、适配器保持导通），再做任何决策
   g_chargingPack = 0;
@@ -564,18 +860,34 @@ void setup() {
   analogSetPinAttenuation(PIN_A_DISCHARGE, ADC_11db);
   analogReadResolution(12);
 
-  // 先读完全部电压，再进主循环做适配器/充电决策
+  // 设置先行（NVS 优先于 config.h 出厂默认），阈值立即按设置走
+  g_settingsStore.begin();
   g_energy.begin();
   g_health.begin();
+  g_health.setThresholds(cfg().fullV, cfg().chargeMinV);
+
+  // 先读完全部电压，再进主循环做适配器/充电决策
   sampleAll();
-  Serial.println("battery-switch-v3 boot");
+  Serial.printf("battery-switch-v3 fw %s boot, device %s\n", kFwVersion, cfg().deviceName.c_str());
   logSerial();
 
-  if (wifiConfigured()) {
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    configTime(TZ_OFFSET_SEC, 0, NTP_SERVER);  // 电量统计的周期翻转靠本地时间
-  }
+  // BLE 常开广播：配网 + 近场控制（与 WiFi 共存）
+  String mac = macString();
+  g_bleName = "BatterySwitch-" + mac.substring(mac.length() - 5, mac.length() - 3) +
+              mac.substring(mac.length() - 2);
+  g_ble.begin(g_bleName);
+  g_ble.setSettingsValue(buildSettingsJson());
+  g_ble.notifyInfo(buildInfoJson());
+
+  // 局域网 HTTP API（WiFi 连上后可访问，mDNS 名 <device_name>.local）
+  g_http.begin(
+      []() { return buildFullStateJson(); },
+      []() { return buildSettingsJson(); },
+      [](const String& body, String& err) { return applySettingsJson(body, err, false); },
+      [](const String& body, String& err) { return applyCommandJson(body, err); },
+      []() { return buildStatusPage(); });
+
+  startWifi();  // 无 SSID 时进配网模式，充放电逻辑照常独立运行
 }
 
 void loop() {
@@ -584,7 +896,10 @@ void loop() {
   uint32_t now = millis();
 
   servicePendingRelay(now);
-  serviceMqtt(now);
+  serviceNetwork(now);
+  serviceBle();
+  serviceBootButton(now);
+  g_http.loop();
 
   if (now - lastCycleMs >= T_CYCLE_MS) {
     float dtSec = lastCycleMs ? (now - lastCycleMs) / 1000.0f : 0;
@@ -599,9 +914,10 @@ void loop() {
     g_health.update(dtSec, g_m.bat, g_chargingPack, g_m.chargeA,
                     g_m.chargeBusV > V_SOLAR_PRESENT);
     logSerial();
+    if (g_ble.connected()) g_ble.notifyState(buildBleStateJson());  // 5 秒一帧
   }
 
-  if (wifiConfigured() && g_mqtt.connected() && now - lastPublishMs >= T_MQTT_PUBLISH_MS) {
+  if (mqttConfigured() && g_mqtt.connected() && now - lastPublishMs >= T_MQTT_PUBLISH_MS) {
     lastPublishMs = now;
     publishState();
   }

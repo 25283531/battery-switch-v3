@@ -25,7 +25,7 @@
 | CN3 | 负载输出（1 脚 12V、2 脚地）：路由器/摄像头/LED/风扇 |
 | CN4 | 太阳能控制器输出（1 脚正、2 脚地） |
 
-> **安全红线**：太阳能控制器充电电压必须设到 **12.6V 锂电模式**。便宜控制器默认铅酸 14.4V 会把 3 串锂充到单节 4.8V，过充有起火风险。调不到 12.6V 的控制器不能直接用。
+> **安全红线**：太阳能控制器充电电压必须设到 **12.6V 锂电模式**。便宜控制器默认铅酸 14.4V 会把 3 串锂充到单节 4.8V，过充有起火风险。调不到 12.6V 的控制器不能直接用。（用户已确认自家控制器可设置锂电模式，上电前仍须实际设到 12.6V。）
 
 ## 固件逻辑
 
@@ -46,12 +46,38 @@
 电流采样：充电 ACS712-30A，`I=(V-2.5)/0.066`；放电 ACS712-05B，`I=(V-2.5)/0.185`。
 零点固定用标称 2.5V——放电回路开机时可能已有负载，不能开机自校零；个体偏差带来约 ±0.1A 误差，够判断趋势，不要拿它当计量表。
 
-## 配置 WiFi / MQTT
+## 配网与 App 使用（无 HA 也能用）
 
-复制 `include/config.example.h` 为 `include/config.h`，填 WiFi 和 MQTT broker（Home Assistant）信息。
-`config.h` 已被 `.gitignore` 忽略，不会提交。**不建 `config.h` 也能编译运行**：WiFi/MQTT 自动禁用，只走串口日志，台架调试用。
+固件 v1.1.0 起支持蓝牙配网，家里没有 Home Assistant 服务器也能用安卓 App
+添加设备、看状态、改设置。协议细节（BLE UUID、JSON、HTTP API）见 `docs/PROTOCOL.md`。
 
-配置后每 60 秒往 `battery_switch/state` 发一帧 JSON 状态（5 组电压、适配器电压/开关、充电组、最高组、充/放电电流、两条母线电压、模式、故障组、电量统计、健康计次），并带 Home Assistant MQTT 自动发现，HA 里会自动出现对应传感器。串口每 5 秒打一行日志（115200，USB CDC）。
+1. **首次上电**：设备自动进配网模式，蓝牙广播名 `BatterySwitch-XXXX`
+   （XXXX 为 MAC 后 4 位）。充放电逻辑不依赖网络，配网前也照常工作。
+2. **App 配网**：安卓 App 扫到设备 → 连接 → 填家里 WiFi（有 HA 的再填 MQTT）→
+   设备连上 WiFi 后 App 会收到确认。设置存设备 NVS，断电不丢。
+3. **日常使用**：App 在局域网里走 `http://battery-switch.local/`（mDNS，
+   设备名可在 App 里改）读状态/改阈值/清待报废标记；走近设备时也能蓝牙直连看。
+   浏览器打开同一地址有简单中文状态页。
+4. **换路由器/忘密码**：长按开发板上 BOOT 键 3 秒，设备清 WiFi 重启进配网模式，
+   App 重新配一遍即可（阈值、电量统计、健康记录都保留）。
+5. **恢复出厂**：App 里发恢复出厂命令，设置/电量/健康记录全部清掉。
+
+阈值（适配器开/关电压、充满电压、充电禁入电压、每组最短充电时长）都能在 App 里改，
+改完立即生效，不用重新烧固件。
+
+### 有 HA 时（MQTT，照旧）
+
+App 配网时填上 MQTT broker（Home Assistant）地址即可：每 60 秒往
+`battery_switch/state` 发一帧 JSON 状态（5 组电压、适配器电压/开关、充电组、最高组、
+充/放电电流、两条母线电压、模式、故障组、电量统计、健康计次），并带 Home Assistant
+MQTT 自动发现，HA 里会自动出现对应传感器。串口每 5 秒打一行日志（115200，USB CDC）。
+没有 HA 就不填 MQTT（或关掉 MQTT 开关），BLE + 局域网 API 不受影响。
+
+### 编译期默认配置（可选）
+
+复制 `include/config.example.h` 为 `include/config.h` 填 WiFi/MQTT，作为出厂默认；
+`config.h` 已被 `.gitignore` 忽略。**不建 `config.h` 也能编译运行**（官方产物即如此），
+上电走蓝牙配网。设置优先级：App 写入的 NVS 设置 > config.h 出厂默认。
 
 ## 电量统计（日/周/月/年）
 
@@ -87,6 +113,10 @@ HA 侧每组一个 `binary_sensor`（`BATn pending scrap`，problem 类）告警
 
 编译在 GitHub Actions 工作流里跑（`.github/workflows/build.yml`，push 或手动触发），产物 `battery-switch-v3-firmware` 里有 `firmware.bin` / `bootloader.bin` / `partitions.bin`。
 本地有 PlatformIO 的话 `pio run` 也一样。
+
+v1.1.0 起固件带 BLE + HTTP，体积超过默认分区，改用 3MB 单 app 分区（`huge_app.csv`，无 OTA）。
+**从 v1.0 升级时三个 bin 都要刷**（bootloader 0x0、partitions 0x8000、firmware 0x10000），
+只刷 firmware.bin 会因分区表对不上起不来。
 
 > **烧录时把开发板从 PCB 排母上拔下来，单独用 USB 烧，烧完再插回去。**
 > 开发板 5V 脚和板载 Buck 的 5V 是直连的，插在板上又插 USB 等于两个 5V 源并联打架。平时运行也不要插 USB。

@@ -1,0 +1,157 @@
+# 设备协议（安卓 App 对接文档）
+
+固件 v1.1.0 起支持 BLE 蓝牙配网 + 近场控制、局域网 HTTP API，家里没有
+Home Assistant 服务器也能用安卓 App 添加设备、看状态、改设置。
+有 HA 时 MQTT 上报照旧（见 README），三种通道互不影响。
+
+## 1. BLE（配网 + 近场控制）
+
+设备常开广播，广播名 `BatterySwitch-XXXX`（XXXX = MAC 后 4 位十六进制大写），
+广播里带下面的服务 UUID。App 扫描时按服务 UUID 或名字前缀过滤即可。
+BLE 与 WiFi 共存，配完网不用断开蓝牙，近场看状态/改设置都能走 BLE。
+
+- MTU：设备请求 517，App 连接后请协商大 MTU（Android `requestMtu(517)`）。
+  状态/设置 JSON 都在一帧内发完（状态 <450 字节）。
+- 写请求：普通 Write 即可；JSON 超过单帧时 Android 会自动走长写
+  （prepare/execute write），设备端 NimBLE 栈透明处理，App 无需分片逻辑。
+  配网 JSON 一般 <300 字节，大 MTU 下一帧写完。
+
+### GATT 服务与特征
+
+服务 UUID：`7A3B0001-4C5D-4E6F-8A9B-0C1D2E3F4A5B`
+
+| 特征 | UUID 后缀 | 属性 | 说明 |
+|---|---|---|---|
+| provision | `7A3B0002-…` | Write | 配网 JSON，写入后存 NVS 并（重）连 WiFi |
+| state | `7A3B0003-…` | Read + Notify | 紧凑状态 JSON，连接期间每 5 秒 notify |
+| settings | `7A3B0004-…` | Read + Write + Notify | 设置 JSON；读/notify 不含密码，写为部分更新 |
+| command | `7A3B0005-…` | Write | 命令 JSON |
+| info | `7A3B0006-…` | Read + Notify | 设备信息；连接时、配网后、WiFi 状态变化时 notify |
+
+（`…` = `4C5D-4E6F-8A9B-0C1D2E3F4A5B`）
+
+### provision（写）
+
+```json
+{"ssid":"HomeWiFi","pass":"wifi密码","mqtt_host":"192.168.1.10","mqtt_port":1883,
+ "mqtt_user":"","mqtt_pass":"","device_name":"battery-switch"}
+```
+
+除 `ssid` 外全部可选（不填的保持原值）。`mqtt_*` 没有 HA 服务器就不用填，
+或填 `"mqtt_enabled":false`。写入后设备存 NVS、连接 WiFi，并通过 info
+特征 notify 连接结果（`wifi:true` + `ip`）。App 应监听 info 确认配网成功，
+超时（如 30 秒）未连上提示检查密码。
+
+### state（读 + notify，每 5 秒）
+
+```json
+{"bat":[12.31,11.98,12.05,10.87,12.40],"adapter_v":12.02,"adapter_on":false,
+ "charging":4,"highest":5,"charge_a":6.35,"discharge_a":2.41,"load_v":12.38,
+ "charge_v":12.55,"mode":"charging","solar_today_wh":812.4,"load_today_wh":603.2,
+ "scrap":[false,false,false,false,false]}
+```
+
+- `bat`：BAT1–BAT5 电压（V）；低于 2V 视为该路没接电池。
+- `charging`：正在充电的组号 1–5，0 = 没在充；`highest`：电压最高组（实际供电组）。
+- `mode`：`battery` / `charging` / `adapter` / `charging+adapter`。
+- `scrap`：每组是否已标记待报废。
+
+### settings（读/写）
+
+读（密码永不回传，只给是否已设置）：
+
+```json
+{"ssid":"HomeWiFi","pass_set":true,"mqtt_host":"192.168.1.10","mqtt_port":1883,
+ "mqtt_user":"","mqtt_pass_set":false,"mqtt_enabled":true,"device_name":"battery-switch",
+ "adapter_on_v":10.5,"adapter_off_v":11.4,"full_v":12.6,"charge_min_v":9.0,"dwell_min":15}
+```
+
+写：同名字段的部分更新，只发改动的字段即可；`pass` / `mqtt_pass` 为明文字段名
+（读时对应 `pass_set` / `mqtt_pass_set`）。改完立即生效并存 NVS，
+设备通过 settings 特征 notify 更新后的完整设置（不含密码）。
+
+阈值含义与钳制范围（超范围自动钳到边界）：
+
+| 字段 | 默认 | 范围 | 含义 |
+|---|---|---|---|
+| `adapter_on_v` | 10.5 | 9.0–12.0 | 最高组低于此持续 60 秒 → 开适配器 |
+| `adapter_off_v` | 11.4 | 10.0–13.0 | 任一组高于此持续 5 分钟 → 关适配器（须 > adapter_on_v，否则自动 +0.5） |
+| `full_v` | 12.6 | 11.0–13.0 | 充满电压，充到换下一组 |
+| `charge_min_v` | 9.0 | 8.0–11.0 | 低于此不充、报故障 |
+| `dwell_min` | 15 | 1–120 | 每组充电最短保持分钟数 |
+
+`device_name` 会清洗成小写字母/数字/连字符，用作 mDNS 名（`<device_name>.local`）。
+
+### command（写）
+
+```json
+{"cmd":"clear_scrap","pack":3}   // 清除第 3 组待报废标记与计次
+{"cmd":"clear_scrap_all"}        // 清除全部
+{"cmd":"reboot"}                 // 重启
+{"cmd":"factory_reset"}          // 清 WiFi+设置+电量+健康记录，重启进配网模式
+```
+
+### info（读 + notify）
+
+```json
+{"fw":"1.1.0","mac":"AA:BB:CC:DD:EE:FF","wifi":true,"ip":"192.168.1.50",
+ "ssid":"HomeWiFi","name":"battery-switch"}
+```
+
+未连 WiFi 时 `wifi:false`、`ip:""`。
+
+## 2. 局域网 HTTP API
+
+WiFi 连上后可用，地址 `http://<device_name>.local/`（默认
+`http://battery-switch.local/`）或 info 里的 IP。无鉴权，仅限家庭局域网使用。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/state` | 完整状态 JSON（见下） |
+| GET | `/api/settings` | 设置 JSON（同 BLE settings 读格式） |
+| POST | `/api/settings` | 写设置，body 为 JSON 部分更新，返回 `{"ok":true}` |
+| POST | `/api/cmd` | 命令 JSON（同 BLE command），返回 `{"ok":true}` |
+| GET | `/` | 简单中文状态页（浏览器看，10 秒刷新） |
+
+错误返回 HTTP 400 + `{"ok":false,"error":"..."}`。
+
+### GET /api/state 结构
+
+扁平字段与 MQTT 状态主题一致（`bat1_v`…`bat5_v`、`adapter_v`、`adapter_on`、
+`charging_pack`、`highest_pack`、`charge_a`、`discharge_a`、`load_bus_v`、
+`charge_bus_v`、`mode`、`faults`、`time_source`、`fw`、累计电量
+`solar/load/adapter_total_kwh`、分期电量 `solar_today_wh` 等、
+供电占比 `solar/adapter_share_{day,week,month,year}_pct`、
+`scrap1`…`scrap5` 为字符串 `"true"/"false"` 供 HA 模板），外加两个嵌套结构：
+
+```json
+"energy": {
+  "day":       {"solar_wh":812.4,"load_wh":603.2,"adapter_wh":0.0,"battery_wh":603.2,
+                "solar_share_pct":100.0,"adapter_share_pct":0.0},
+  "last_day":  { ... }, "week": { ... }, "last_week": { ... },
+  "month":     { ... }, "last_month": { ... },
+  "year":      { ... }, "last_year": { ... }
+},
+"health": [
+  {"pack":1,"strikes":0,"scrap":false,"faults":0,"reason":""}, ...
+]
+```
+
+`energy` 每期：`solar_wh` 发电量、`load_wh` 用电量、`adapter_wh` 适配器供电量、
+`battery_wh` 电池供电量、`*_share_pct` 供电来源占比（分母 = 发电量 + 适配器供电量）。
+周期：日 = 自然日，周 = ISO 周（周一至周日），月/年 = 自然月/年，
+`last_*` 为上一个完整期。`health[].reason` 为最近一次计次原因
+（`fast_fall` / `no_full` / `low_vs_peers` / `undervoltage`）。
+
+## 3. 配网与重置流程
+
+1. **首次上电**（无 NVS WiFi、无 config.h）：设备进配网模式，BLE 广播
+   `BatterySwitch-XXXX`；充放电逻辑照常独立运行，不依赖网络。
+2. App 扫到设备 → 连接 → 写 provision → 监听 info，`wifi:true` 即配网成功。
+   之后 App 可走局域网 HTTP（mDNS/IP）或继续 BLE 近场控制。
+3. **换路由器/忘密码**：长按开发板 BOOT 键 3 秒 → 清 WiFi 凭证重启进配网模式
+   （阈值、电量、健康记录保留），App 重新配网即可。
+4. **恢复出厂**：App 发 `factory_reset` 命令，全部清掉。
+5. 设置优先级：NVS（App 写入）> `include/config.h`（编译期出厂默认）。
+   BOOT 清 WiFi 后若 config.h 里有 SSID，重启会按出厂默认重连——
+   用 App 配网的设备建议固件不带 config.h（官方产物即如此）。
