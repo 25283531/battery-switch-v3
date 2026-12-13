@@ -1,0 +1,4 @@
+.pio/
+.vscode/
+# 本地凭证，绝不提交
+include/config.h
