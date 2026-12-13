@@ -51,7 +51,37 @@
 复制 `include/config.example.h` 为 `include/config.h`，填 WiFi 和 MQTT broker（Home Assistant）信息。
 `config.h` 已被 `.gitignore` 忽略，不会提交。**不建 `config.h` 也能编译运行**：WiFi/MQTT 自动禁用，只走串口日志，台架调试用。
 
-配置后每 60 秒往 `battery_switch/state` 发一帧 JSON 状态（5 组电压、适配器电压/开关、充电组、最高组、充/放电电流、两条母线电压、模式、故障组），并带 Home Assistant MQTT 自动发现，HA 里会自动出现对应传感器。串口每 5 秒打一行日志（115200，USB CDC）。
+配置后每 60 秒往 `battery_switch/state` 发一帧 JSON 状态（5 组电压、适配器电压/开关、充电组、最高组、充/放电电流、两条母线电压、模式、故障组、电量统计、健康计次），并带 Home Assistant MQTT 自动发现，HA 里会自动出现对应传感器。串口每 5 秒打一行日志（115200，USB CDC）。
+
+## 电量统计（日/周/月/年）
+
+功率积分：发电量 = ∫ 充电母线电压 × 充电电流（仅继电器吸合充电时），用电量 = ∫ 负载母线电压 × 放电电流。
+按本地时间（NTP 对时，UTC+8）分期：日 = 自然日（零点清零），周 = ISO 周（周一至周日），月 = 自然月，年 = 自然年。
+每期保存"当前期"和"上一个完整期"（如昨日发电量），全部存 NVS，每 5 分钟落盘一次、周期翻转立即落盘，重启不丢。
+NTP 没同步时不翻转、继续累加，状态里 `time_source` 为 `"none"`（同步后为 `"ntp"`）。
+
+HA 侧实体（自动发现）：
+
+- `solar_total_kwh` / `load_total_kwh` / `adapter_total_kwh`：累计电量，`device_class=energy`、`state_class=total_increasing`，可直接进 HA 能源面板和折线图。
+- `solar_today_wh` / `load_today_wh` / `solar_yesterday_wh` / `load_yesterday_wh` / `solar_week_wh` / `load_week_wh` / `solar_month_wh` / `load_month_wh` / `solar_year_wh` / `load_year_wh`：分期电量（Wh）。
+- 状态 JSON 里另有各期 `adapter_*_wh`、`battery_today_wh` 等原始字段，需要时自己建模板传感器。
+
+**供电占比**：适配器那路没有电流传感器，负载电量按供电状态归属——适配器开着且其电压明显高于最高电池组（实际在供电）时，负载电量记 `adapter_wh`，否则记 `battery_wh`。
+占比的分母定义为**发电量 + 适配器供电量**：`solar_share_*_pct = solar_wh / (solar_wh + adapter_wh)`，`adapter_share_*_pct` 同理，两者相加 100%。
+注意太阳能电量是经电池转手再供负载的，这个占比看的是"能源来源"（太阳 vs 市电），不是负载每一度电的直接出处。
+
+## 电池报废预警
+
+逐组跟踪健康异常，计次（strike），满 3 次标记**待报废**。判定（启发式，阈值在 `src/pack_health.cpp` 顶部可调）：
+
+- `fast_fall`：充满（≥12.6V）后 2 小时内电压跌幅 >1.0V 且比同伴中位跌幅多 0.6V 以上——容量/内阻不行。
+- `no_full`：长时间充电充不满——单次会话充入电量超过该组历史典型满充电量的 2 倍且多 5Ah 以上，或充 6 小时电压涨幅 <0.3V。
+- `low_vs_peers`：无太阳能时静置电压低于同伴中位数 0.8V 以上，连续 3 次小时检查成立（24 小时冷却）。
+- `undervoltage`：电压跌破 9.0V，每次故障事件计 1 次。
+
+待报废的组**退出充电选择**（不再继续煮坏电池），放电是理想二极管硬件行为、不受影响，电压照常监测上报。
+HA 侧每组一个 `binary_sensor`（`BATn pending scrap`，problem 类）告警；状态 JSON 的 `health` 数组带每组计次、故障次数和最近原因，串口也会打日志。
+计次和标记存 NVS，重启不丢。换了电池或确认是误报后，往命令主题 `battery_switch/cmd` 发 `clear_scrap:N`（N=1-5）或 `clear_scrap:all` 清除标记和计次。
 
 ## 编译与烧录
 

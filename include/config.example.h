@@ -11,3 +11,7 @@
 #define MQTT_USER     ""               // 无账号密码就留空
 #define MQTT_PASSWORD ""
 #define MQTT_TOPIC    "battery_switch/state"
+#define MQTT_CMD_TOPIC "battery_switch/cmd"  // 命令主题（清除待报废标记等）
+
+#define NTP_SERVER    "pool.ntp.org"   // 电量统计按本地时间分日/周/月/年
+#define TZ_OFFSET_SEC (8 * 3600)       // 中国时区 UTC+8

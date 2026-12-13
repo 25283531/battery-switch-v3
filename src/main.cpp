@@ -21,6 +21,10 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <PubSubClient.h>
+#include <time.h>
+
+#include "energy_stats.h"
+#include "pack_health.h"
 
 // 本地凭证（include/config.h，已 gitignore）；没有该文件时 WiFi/MQTT 禁用，照常编译运行
 #if __has_include("config.h")
@@ -34,6 +38,15 @@
 #define MQTT_USER ""
 #define MQTT_PASSWORD ""
 #define MQTT_TOPIC "battery_switch/state"
+#endif
+#ifndef MQTT_CMD_TOPIC
+#define MQTT_CMD_TOPIC "battery_switch/cmd"
+#endif
+#ifndef NTP_SERVER
+#define NTP_SERVER "pool.ntp.org"
+#endif
+#ifndef TZ_OFFSET_SEC
+#define TZ_OFFSET_SEC (8 * 3600)  // 中国时区 UTC+8，无夏令时
 #endif
 
 // ---------- 引脚 ----------
@@ -101,6 +114,9 @@ static uint32_t g_lowCurrentSinceMs = 0;   // 充电电流 <0.5A 起始
 static uint32_t g_chargeInhibitUntilMs = 0; // 低电流退出后的冷却截止
 static bool     g_bootDecided    = false;  // 开机首次适配器决策已做
 
+static EnergyStats g_energy;   // 电量统计（日/周/月/年，NVS 持久化）
+static PackHealth  g_health;   // 电池报废预警（计次/待报废标记，NVS 持久化）
+
 // ---------- 74HC595 ----------
 // 状态字节：bit0-4 = K1-K5 线圈，bit5/6 空闲恒 0，bit7 = 适配器 CTL（1=关，0=开）
 static uint8_t g_595State = 0x00;  // 全 0 = 继电器全断、适配器开（安全态）
@@ -158,7 +174,8 @@ static void sampleAll() {
 // ---------- 电池组判断 ----------
 static bool packConnected(int i) { return g_m.bat[i] >= V_EMPTY; }
 static bool packFault(int i)     { return packConnected(i) && g_m.bat[i] < V_FAULT_LOW; }
-static bool packEligible(int i)  { return g_m.bat[i] >= V_FAULT_LOW && g_m.bat[i] < V_FULL; }
+// 待报废的组退出充电选择（不再继续"煮"坏电池；放电是硬件行为，不受影响）
+static bool packEligible(int i)  { return g_m.bat[i] >= V_FAULT_LOW && g_m.bat[i] < V_FULL && !g_health.isScrap(i); }
 
 static int highestPack() {  // 放电实际由理想二极管自动选最高组，这里只用于上报/适配器逻辑
   int best = 0;
@@ -198,6 +215,10 @@ static float secondLowestEligibleVoltage(int excludePack) {
 // ---------- 充电继电器切换（先断、死区 100ms、再合，非阻塞） ----------
 static void requestChargePack(int pack, uint32_t now) {
   if (pack == g_chargingPack && g_pendingPack < 0) return;
+  if (g_chargingPack > 0) {
+    int cur = g_chargingPack - 1;
+    g_health.onChargeEnd(cur, g_m.bat[cur] >= V_FULL, g_m.bat);
+  }
   g_chargingPack = 0;               // 先全部断开
   g_pendingPack = pack;             // 0 表示只断不开
   g_pendingAtMs = now + T_RELAY_DEAD_MS;
@@ -213,6 +234,7 @@ static void servicePendingRelay(uint32_t now) {
     g_relayOnSinceMs = now;
     g_chargeStartMs = now;
     g_lowCurrentSinceMs = 0;
+    g_health.onChargeStart(g_chargingPack - 1, g_m.bat[g_chargingPack - 1]);
   }
   applyOutputs();
 }
@@ -330,7 +352,11 @@ static void logSerial() {
                 g_chargingPack, highestPack());
   for (int i = 0; i < PACK_COUNT; i++) {
     if (packFault(i)) Serial.printf(" FAULT:BAT%d", i + 1);
+    if (g_health.isScrap(i)) Serial.printf(" SCRAP:BAT%d", i + 1);
   }
+  const EnergySnapshot& e = g_energy.snapshot();
+  Serial.printf(" | today solar %.0fWh load %.0fWh (adapter %.0f%%)",
+                e.day.solarWh, e.day.loadWh, EnergyStats::adapterSharePct(e.day));
   Serial.println();
 }
 
@@ -359,17 +385,38 @@ static void publishDiscovery() {
     {"highest_pack", "Highest pack", "{{ value_json.highest_pack }}", "", ""},
     {"adapter_on", "Adapter on", "{{ value_json.adapter_on }}", "", ""},
     {"mode", "Mode", "{{ value_json.mode }}", "", ""},
+    // 电量：累计值 total_increasing 给 HA 能源面板/折线图；分期值 Wh
+    {"solar_total_kwh", "Solar total", "{{ value_json.solar_total_kwh }}", "kWh", "energy"},
+    {"load_total_kwh", "Load total", "{{ value_json.load_total_kwh }}", "kWh", "energy"},
+    {"adapter_total_kwh", "Adapter total", "{{ value_json.adapter_total_kwh }}", "kWh", "energy"},
+    {"solar_today_wh", "Solar today", "{{ value_json.solar_today_wh }}", "Wh", "energy"},
+    {"load_today_wh", "Load today", "{{ value_json.load_today_wh }}", "Wh", "energy"},
+    {"solar_yesterday_wh", "Solar yesterday", "{{ value_json.solar_yesterday_wh }}", "Wh", "energy"},
+    {"load_yesterday_wh", "Load yesterday", "{{ value_json.load_yesterday_wh }}", "Wh", "energy"},
+    {"solar_week_wh", "Solar this week", "{{ value_json.solar_week_wh }}", "Wh", "energy"},
+    {"load_week_wh", "Load this week", "{{ value_json.load_week_wh }}", "Wh", "energy"},
+    {"solar_month_wh", "Solar this month", "{{ value_json.solar_month_wh }}", "Wh", "energy"},
+    {"load_month_wh", "Load this month", "{{ value_json.load_month_wh }}", "Wh", "energy"},
+    {"solar_year_wh", "Solar this year", "{{ value_json.solar_year_wh }}", "Wh", "energy"},
+    {"load_year_wh", "Load this year", "{{ value_json.load_year_wh }}", "Wh", "energy"},
+    {"solar_share_day_pct", "Solar share today", "{{ value_json.solar_share_day_pct }}", "%", ""},
+    {"adapter_share_day_pct", "Adapter share today", "{{ value_json.adapter_share_day_pct }}", "%", ""},
+    {"solar_share_month_pct", "Solar share this month", "{{ value_json.solar_share_month_pct }}", "%", ""},
+    {"adapter_share_month_pct", "Adapter share this month", "{{ value_json.adapter_share_month_pct }}", "%", ""},
   };
   for (const Ent& e : ents) {
     char topic[96];
     snprintf(topic, sizeof(topic), "homeassistant/sensor/battery_switch/%s/config", e.id);
-    char payload[384];
+    char payload[448];
+    bool isTotal = strstr(e.id, "_total_") != nullptr;
     if (strlen(e.unit) > 0) {
       snprintf(payload, sizeof(payload),
                "{\"name\":\"%s\",\"uniq_id\":\"battery_switch_%s\",\"stat_t\":\"%s\","
                "\"val_tpl\":\"%s\",\"unit_of_meas\":\"%s\",\"dev_cla\":\"%s\","
+               "\"stat_cla\":\"%s\","
                "\"dev\":{\"ids\":[\"battery_switch\"],\"name\":\"Battery Switch v3\"}}",
-               e.name, e.id, MQTT_TOPIC, e.tmpl, e.unit, e.devClass);
+               e.name, e.id, MQTT_TOPIC, e.tmpl, e.unit, e.devClass,
+               isTotal ? "total_increasing" : "total");
     } else {
       snprintf(payload, sizeof(payload),
                "{\"name\":\"%s\",\"uniq_id\":\"battery_switch_%s\",\"stat_t\":\"%s\","
@@ -377,6 +424,20 @@ static void publishDiscovery() {
                "\"dev\":{\"ids\":[\"battery_switch\"],\"name\":\"Battery Switch v3\"}}",
                e.name, e.id, MQTT_TOPIC, e.tmpl);
     }
+    g_mqtt.publish(topic, payload, true);
+  }
+  // 待报废告警：每组一个 binary_sensor（problem 类）
+  for (int i = 0; i < PACK_COUNT; i++) {
+    char topic[96];
+    snprintf(topic, sizeof(topic),
+             "homeassistant/binary_sensor/battery_switch/bat%d_scrap/config", i + 1);
+    char payload[384];
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"BAT%d pending scrap\",\"uniq_id\":\"battery_switch_bat%d_scrap\","
+             "\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.scrap%d }}\","
+             "\"pl_on\":\"true\",\"pl_off\":\"false\",\"dev_cla\":\"problem\","
+             "\"dev\":{\"ids\":[\"battery_switch\"],\"name\":\"Battery Switch v3\"}}",
+             i + 1, i + 1, MQTT_TOPIC, i + 1);
     g_mqtt.publish(topic, payload, true);
   }
   g_discoverySent = true;
@@ -388,17 +449,68 @@ static void publishState() {
   for (int i = 0; i < PACK_COUNT; i++) {
     if (packFault(i)) off += snprintf(faults + off, sizeof(faults) - off, "%sBAT%d", off ? "," : "", i + 1);
   }
-  char payload[512];
+  const EnergySnapshot& e = g_energy.snapshot();
+  char health[320] = "";
+  off = 0;
+  for (int i = 0; i < PACK_COUNT; i++) {
+    const PackHealthInfo& h = g_health.info(i);
+    off += snprintf(health + off, sizeof(health) - off,
+                    "%s{\"pack\":%d,\"strikes\":%u,\"scrap\":%s,\"faults\":%u,\"reason\":\"%s\"}",
+                    off ? "," : "", i + 1, h.strikes, h.scrap ? "true" : "false",
+                    h.faultCount, h.reason);
+  }
+  char payload[1600];
   snprintf(payload, sizeof(payload),
            "{\"bat1_v\":%.2f,\"bat2_v\":%.2f,\"bat3_v\":%.2f,\"bat4_v\":%.2f,\"bat5_v\":%.2f,"
            "\"adapter_v\":%.2f,\"adapter_on\":%s,\"charging_pack\":%d,\"highest_pack\":%d,"
            "\"charge_a\":%.2f,\"discharge_a\":%.2f,\"load_bus_v\":%.2f,\"charge_bus_v\":%.2f,"
-           "\"mode\":\"%s\",\"faults\":\"%s\"}",
+           "\"mode\":\"%s\",\"faults\":\"%s\",\"time_source\":\"%s\","
+           "\"solar_total_kwh\":%.3f,\"load_total_kwh\":%.3f,\"adapter_total_kwh\":%.3f,"
+           "\"solar_today_wh\":%.1f,\"load_today_wh\":%.1f,\"adapter_today_wh\":%.1f,\"battery_today_wh\":%.1f,"
+           "\"solar_yesterday_wh\":%.1f,\"load_yesterday_wh\":%.1f,"
+           "\"solar_week_wh\":%.1f,\"load_week_wh\":%.1f,"
+           "\"solar_month_wh\":%.1f,\"load_month_wh\":%.1f,"
+           "\"solar_year_wh\":%.1f,\"load_year_wh\":%.1f,"
+           "\"solar_share_day_pct\":%.1f,\"adapter_share_day_pct\":%.1f,"
+           "\"solar_share_week_pct\":%.1f,\"adapter_share_week_pct\":%.1f,"
+           "\"solar_share_month_pct\":%.1f,\"adapter_share_month_pct\":%.1f,"
+           "\"solar_share_year_pct\":%.1f,\"adapter_share_year_pct\":%.1f,"
+           "\"scrap1\":%s,\"scrap2\":%s,\"scrap3\":%s,\"scrap4\":%s,\"scrap5\":%s,"
+           "\"health\":[%s]}",
            g_m.bat[0], g_m.bat[1], g_m.bat[2], g_m.bat[3], g_m.bat[4],
            g_m.adapterV, g_adapterOn ? "true" : "false", g_chargingPack, highestPack(),
            g_m.chargeA, g_m.dischargeA, g_m.loadBusV, g_m.chargeBusV,
-           modeString(), faults);
+           modeString(), faults, e.timeValid ? "ntp" : "none",
+           e.solarTotalWh / 1000.0, e.loadTotalWh / 1000.0, e.adapterTotalWh / 1000.0,
+           e.day.solarWh, e.day.loadWh, e.day.adapterWh, e.day.batteryWh,
+           e.lastDay.solarWh, e.lastDay.loadWh,
+           e.week.solarWh, e.week.loadWh,
+           e.month.solarWh, e.month.loadWh,
+           e.year.solarWh, e.year.loadWh,
+           EnergyStats::solarSharePct(e.day), EnergyStats::adapterSharePct(e.day),
+           EnergyStats::solarSharePct(e.week), EnergyStats::adapterSharePct(e.week),
+           EnergyStats::solarSharePct(e.month), EnergyStats::adapterSharePct(e.month),
+           EnergyStats::solarSharePct(e.year), EnergyStats::adapterSharePct(e.year),
+           g_health.isScrap(0) ? "true" : "false", g_health.isScrap(1) ? "true" : "false",
+           g_health.isScrap(2) ? "true" : "false", g_health.isScrap(3) ? "true" : "false",
+           g_health.isScrap(4) ? "true" : "false",
+           health);
   g_mqtt.publish(MQTT_TOPIC, payload, true);
+}
+
+// MQTT 命令：clear_scrap:N（N=1-5）/ clear_scrap:all 清除待报废标记
+static void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  char msg[32];
+  unsigned int n = length < sizeof(msg) - 1 ? length : sizeof(msg) - 1;
+  memcpy(msg, payload, n);
+  msg[n] = '\0';
+  Serial.printf("[mqtt] cmd %s: %s\n", topic, msg);
+  if (strcmp(msg, "clear_scrap:all") == 0) {
+    g_health.clearScrap(-1);
+  } else if (strncmp(msg, "clear_scrap:", 12) == 0) {
+    int pack = atoi(msg + 12);
+    if (pack >= 1 && pack <= PACK_COUNT) g_health.clearScrap(pack - 1);
+  }
 }
 
 static void serviceMqtt(uint32_t now) {
@@ -415,11 +527,15 @@ static void serviceMqtt(uint32_t now) {
     if (now - g_lastMqttRetryMs >= 5000) {
       g_lastMqttRetryMs = now;
       g_mqtt.setServer(MQTT_HOST, MQTT_PORT);
-      g_mqtt.setBufferSize(640);  // 默认 256 不够装发现/状态 JSON
+      g_mqtt.setBufferSize(1792);  // 默认 256 不够装发现/状态 JSON
+      g_mqtt.setCallback(mqttCallback);
       bool ok = (strlen(MQTT_USER) > 0)
                     ? g_mqtt.connect("battery-switch-v3", MQTT_USER, MQTT_PASSWORD)
                     : g_mqtt.connect("battery-switch-v3");
-      if (ok && !g_discoverySent) publishDiscovery();
+      if (ok) {
+        g_mqtt.subscribe(MQTT_CMD_TOPIC);
+        if (!g_discoverySent) publishDiscovery();
+      }
     }
     return;
   }
@@ -449,6 +565,8 @@ void setup() {
   analogReadResolution(12);
 
   // 先读完全部电压，再进主循环做适配器/充电决策
+  g_energy.begin();
+  g_health.begin();
   sampleAll();
   Serial.println("battery-switch-v3 boot");
   logSerial();
@@ -456,6 +574,7 @@ void setup() {
   if (wifiConfigured()) {
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    configTime(TZ_OFFSET_SEC, 0, NTP_SERVER);  // 电量统计的周期翻转靠本地时间
   }
 }
 
@@ -468,10 +587,17 @@ void loop() {
   serviceMqtt(now);
 
   if (now - lastCycleMs >= T_CYCLE_MS) {
+    float dtSec = lastCycleMs ? (now - lastCycleMs) / 1000.0f : 0;
     lastCycleMs = now;
     sampleAll();
     adapterLogic(now);
     chargeLogic(now);
+    // 电量积分：适配器开着且电压明显高于最高组 = 实际在供电，负载电量归它
+    bool adapterSupplying = g_adapterOn && g_m.adapterV > highestVoltage() + 0.2f;
+    g_energy.update(dtSec, g_m.chargeBusV, g_m.chargeA, g_chargingPack > 0,
+                    g_m.loadBusV, g_m.dischargeA, adapterSupplying);
+    g_health.update(dtSec, g_m.bat, g_chargingPack, g_m.chargeA,
+                    g_m.chargeBusV > V_SOLAR_PRESENT);
     logSerial();
   }
 
