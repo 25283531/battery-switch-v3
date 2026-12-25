@@ -1,16 +1,19 @@
-// battery-switch-v3 固件 v1.2.0（ESP32-S3 Super Mini）
-// v1.2.0：适配 v3.1 硬件——第二颗 74HC595 级联驱动 12 颗状态 LED（供电/充电/
-//         适配器/故障），电流采样由 ACS712 改为 INA180A2 + 分流电阻。
-//         【注意】v1.2.0 只用于 v3.1 板：旧 v3 板的 ACS712 零点 2.5V 会被读成
-//         充电 10A / 放电 5A 的假电流，充电逻辑与电量统计全错，不要刷到 v3 板。
-//         （LED 位本身对 v3 无害：16 位移位后落在单颗 595 里的仍是继电器字节。）
+// battery-switch-v3 固件 v1.3.0（ESP32-S3 Super Mini）
+// v1.3.0：适配 v3.1 硬件——单颗 74HC595（8 位移位，同 v1.1.0），仅 2 颗状态
+//         LED：Q5 = 适配器电源灯，Q6 = 充电灯（任一组充电中）；电流采样
+//         INA180A2 + 分流电阻（同 v1.2.0 系数）。
+//         【注意】v1.3.0 只用于 v3.1 板（INA180）：旧 v3 板的 ACS712 零点 2.5V
+//         会被读成充电 10A / 放电 5A 的假电流，充电逻辑与电量统计全错，
+//         不要刷到 v3 板（v3 板继续用 v1.1.0）。
+//         v1.2.0（第二颗 595 级联 + 12 颗 LED）对应硬件方案已取消、从未制板，
+//         被 v1.3.0 取代，不要再用。
 // v1.1.0：BLE 蓝牙配网 + 近场控制、局域网 HTTP API、设置存 NVS（App 可改阈值），
 //         无 Home Assistant 的家庭也能用安卓 App；协议见 docs/PROTOCOL.md。
 //
 // 硬件：5 组 3 串三元锂 + 1 路 12V 适配器，充放电分母线。
 //   放电：每路 LTC4412 理想二极管并联，电压最高自动供电，固件不切换、无断电空档。
 //   充电：太阳能控制器 → CHARGE_BUS → 5 颗 SRA 继电器选一组充，一次只吸合一颗。
-//   适配器：理想二极管挂 LOAD_BUS，595#1 Q7 控制 LTC4412 CTL（高=关，低=开，
+//   适配器：理想二极管挂 LOAD_BUS，595 Q7 控制 LTC4412 CTL（高=关，低=开，
 //           悬空默认导通，所以冷启动不死锁，见 docs/DESIGN-v3.md §4）。
 // 旧 v2 的继电器轮换放电、同组又充又放逻辑已删除，不再实现。
 //
@@ -18,22 +21,15 @@
 //   GPIO1  V_BAT_ADC  CD74HC4051 公共端（ADC1）
 //   GPIO2  A_CHARGE   INA180A2 充电电流（ADC1，5mΩ 分流，0.25V/A）
 //   GPIO4  A_DISCHARGE INA180A2 放电电流（ADC1，10mΩ 分流，0.5V/A）
-//   GPIO5/6/7         74HC595 DS / SHCP / STCP（两颗级联共用，见下）
+//   GPIO5/6/7         74HC595 DS / SHCP / STCP（单颗，8 位移位）
 //   GPIO8/9/10        CD74HC4051 S0 / S1 / S2
-//   GPIO11            适配器 LED（直驱，高=亮）
-//   GPIO12            故障 LED（直驱，高=亮，故障时 1Hz 闪烁）
-//   GPIO3 strapping 脚不用；GPIO13 空闲；GPIO48 板载 RGB 灯不碰；B+ 不接。
-//   （GPIO11/12 是 ADC2 脚，WiFi 开着时不能做模拟量，但做数字输出没问题。）
+//   GPIO3 strapping 脚不用；GPIO11/12/13 空闲；GPIO48 板载 RGB 灯不碰；B+ 不接。
 // 4051 通道：A0-A4 = BAT1-BAT5，A5 = 适配器电压，A6 = LOAD_BUS，A7 = CHARGE_BUS。
-// 595 级联：ESP32 DS → 595#1 DS，595#1 Q7'（级联输出）→ 595#2 DS，SHCP/STCP 共用。
-//   每次移位 16 位：先送 595#2 的字节（被后送的字节顶进 #2），再送 595#1 的字节，
-//   最后 STCP 锁存——继电器与 LED 同一帧更新，锁存前输出不变，不会抖继电器。
-// 595#1 输出：Q0-Q4 = 继电器 K1-K5 线圈（经 ULN2803，高=吸合），
-//             Q5 = BAT4 充电 LED，Q6 = BAT5 充电 LED，
-//             Q7 = 适配器 CTL（直连，高=关、低=开）。
-// 595#2 输出：Q0-Q4 = BAT1-BAT5 供电 LED，Q5-Q7 = BAT1-BAT3 充电 LED。
-// 12 颗 LED = 供电 5 + 充电 5（595#2 Q0-Q4/Q5-Q7 与 595#1 Q5/Q6 分担）
-//            + 适配器（GPIO11）+ 故障（GPIO12）。PCB 布局按此映射走线。
+// 595 输出：Q0-Q4 = 继电器 K1-K5 线圈（经 ULN2803，高=吸合），
+//           Q5 = 适配器 LED（高=亮），Q6 = 充电 LED（高=亮），
+//           Q7 = 适配器 CTL（直连，高=关、低=开）。
+//           每次移位 8 位、STCP 锁存，继电器与 LED 同一帧更新，
+//           锁存前输出不变，不会抖继电器。
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -51,7 +47,7 @@
 #include "pack_health.h"
 #include "settings.h"
 
-static const char* kFwVersion = "1.2.0";
+static const char* kFwVersion = "1.3.0";
 
 // ---------- 引脚 ----------
 static const int PIN_V_BAT_ADC   = 1;
@@ -63,8 +59,6 @@ static const int PIN_595_STCP    = 7;
 static const int PIN_MUX_S0      = 8;
 static const int PIN_MUX_S1      = 9;
 static const int PIN_MUX_S2      = 10;
-static const int PIN_LED_ADAPTER = 11;  // 适配器 LED 直驱（高=亮）
-static const int PIN_LED_FAULT   = 12;  // 故障 LED 直驱（高=亮，故障时闪烁）
 static const int PIN_BOOT_BUTTON = 0;   // Super Mini 板载 BOOT 键，长按 3 秒清 WiFi 配网
 
 static const int PACK_COUNT = 5;
@@ -133,22 +127,15 @@ static bool g_wifiWasConnected = false;
 static bool g_bleWasConnected = false;
 static const Settings& cfg() { return g_settingsStore.get(); }
 
-// ---------- 74HC595 级联 + 状态 LED（v3.1） ----------
-// 字节 A = 595#1：bit0-4 = K1-K5 线圈，bit5 = BAT4 充电 LED，
-//                 bit6 = BAT5 充电 LED，bit7 = 适配器 CTL（1=关，0=开）
-// 字节 B = 595#2：bit0-4 = BAT1-BAT5 供电 LED，bit5-7 = BAT1-BAT3 充电 LED
-// GPIO11 = 适配器 LED，GPIO12 = 故障 LED（均高=亮）。
-// 移位顺序：先送字节 B（被顶进 595#2），再送字节 A（落在 595#1），STCP 锁存。
-// 继电器与 LED 永远同一帧 16 位一起更新，锁存前输出保持旧值，不抖继电器。
-static uint8_t g_595ByteA = 0x00;  // 全 0 = 继电器全断、适配器开（安全态）
-static uint8_t g_595ByteB = 0x00;
-static bool g_ledAdapter = false;
-static bool g_ledFault   = false;
+// ---------- 74HC595 输出（单颗，v3.1 两颗 LED） ----------
+// bit0-4 = K1-K5 线圈（经 ULN2803，高=吸合），bit5 = 适配器 LED（高=亮），
+// bit6 = 充电 LED（高=亮），bit7 = 适配器 CTL（1=关，0=开）。
+// 每次移位 8 位、STCP 锁存，继电器与 LED 同一帧更新，锁存前输出保持旧值，
+// 不抖继电器。
+static uint8_t g_595Byte = 0x00;  // 全 0 = 继电器全断、LED 全灭、适配器开（安全态）
 static bool g_outputsValid = false;  // 上电首次 applyOutputs 前为 false
 
-static bool packFault(int i);        // 前向声明（定义在电池组判断段）
-static int highestPack();
-static float highestVoltage();
+static float highestVoltage();  // 前向声明（定义在电池组判断段）
 
 // 适配器是否实际在供电：使能且电压明显高于最高电池组（理想二极管由它导通）。
 // 与电量统计的归属判据一致（energy update 用同一个函数）。
@@ -156,69 +143,40 @@ static bool adapterSupplying() {
   return g_adapterOn && g_m.adapterV > highestVoltage() + 0.2f;
 }
 
-// LED 逻辑：
-//   供电 LED：电压最高组（理想二极管实际供电组）；适配器实际供电时全灭，
-//             改亮适配器 LED——同一时刻只指示一个供电来源。
-//             无电池接入（最高组=0）时供电 LED 全灭。
-//   充电 LED：当前继电器吸合的组（死区切换瞬间全灭，与触点实况一致）。
-//   适配器 LED：适配器实际供电时亮（仅使能但电池电压更高时不亮，
-//               此时供电 LED 指示电池组在供）。
-//   故障 LED：任一组待报废或电压故障（<charge_min_v，默认 9.0V）时 1Hz 闪烁。
-static void computeOutputs(uint32_t now, uint8_t& byteA, uint8_t& byteB,
-                           bool& ledAdapter, bool& ledFault) {
-  byteA = 0;
-  byteB = 0;
+// LED 逻辑（v3.1 仅 2 颗）：
+//   适配器 LED（Q5）：适配器实际供电时亮（仅使能但电池电压更高时不亮，
+//                     此时实际是电池组在供）。
+//   充电 LED（Q6）：任一组充电继电器吸合时亮；跟继电器触点实况，
+//                   换组先断后合的 100ms 死区内灭。
+static uint8_t computeOutputs() {
+  uint8_t b = 0;
   if (g_chargingPack >= 1 && g_chargingPack <= PACK_COUNT) {
-    byteA |= (uint8_t)(1u << (g_chargingPack - 1));  // 继电器线圈
-    // 充电 LED：BAT1-3 在 595#2 Q5-Q7，BAT4/5 在 595#1 Q5/Q6
-    if (g_chargingPack <= 3) byteB |= (uint8_t)(1u << (4 + g_chargingPack));
-    else                     byteA |= (uint8_t)(1u << (g_chargingPack + 1));
+    b |= (uint8_t)(1u << (g_chargingPack - 1));  // 继电器线圈
+    b |= 0x40;                                   // Q6 充电 LED
   }
-  if (!g_adapterOn) byteA |= 0x80;  // 595#1 Q7 高 = 适配器关；低 = 开
-
-  ledAdapter = adapterSupplying();
-  int hp = highestPack();
-  if (!ledAdapter && hp >= 1) byteB |= (uint8_t)(1u << (hp - 1));  // 供电 LED
-
-  bool fault = false;
-  for (int i = 0; i < PACK_COUNT; i++) {
-    if (g_health.isScrap(i) || packFault(i)) fault = true;
-  }
-  ledFault = fault && ((now / 500) % 2 == 0);  // 故障时 1Hz 闪烁（500ms 亮/灭）
+  if (adapterSupplying()) b |= 0x20;  // Q5 适配器 LED
+  if (!g_adapterOn) b |= 0x80;        // Q7 高 = 适配器关；低 = 开
+  return b;
 }
 
-// 统一生成并锁存全部输出（继电器 + 12 颗 LED），保证绝不同时吸合两颗继电器。
-// 继电器/适配器状态变化时调用（强制移位）；LED 变化走 serviceLeds 按需调用。
+// 统一生成并锁存全部输出（继电器 + 2 颗 LED），保证绝不同时吸合两颗继电器。
+// 继电器/适配器状态变化时调用（强制移位）；LED 变化走 serviceOutputs 按需调用。
 static void applyOutputs() {
-  uint8_t a, b;
-  bool ledAdapter, ledFault;
-  computeOutputs(millis(), a, b, ledAdapter, ledFault);
+  uint8_t b = computeOutputs();
   // 互锁断言：继电器位至多一个为 1
-  uint8_t relayBits = a & 0x1F;
+  uint8_t relayBits = b & 0x1F;
   assert((relayBits & (relayBits - 1)) == 0);
-  g_595ByteA = a;
-  g_595ByteB = b;
-  g_ledAdapter = ledAdapter;
-  g_ledFault = ledFault;
+  g_595Byte = b;
   g_outputsValid = true;
   digitalWrite(PIN_595_STCP, LOW);
-  shiftOut(PIN_595_DS, PIN_595_SHCP, MSBFIRST, b);  // 先送 595#2 字节
-  shiftOut(PIN_595_DS, PIN_595_SHCP, MSBFIRST, a);  // 再送 595#1 字节
+  shiftOut(PIN_595_DS, PIN_595_SHCP, MSBFIRST, b);
   digitalWrite(PIN_595_STCP, HIGH);
-  digitalWrite(PIN_LED_ADAPTER, ledAdapter ? HIGH : LOW);
-  digitalWrite(PIN_LED_FAULT, ledFault ? HIGH : LOW);
 }
 
-// 主循环每轮调用：LED 期望状态与已输出不一致时才移位（故障闪烁、采样后
-// 最高组变化等都在这里生效），状态没变不打扰 595。
-static void serviceLeds(uint32_t now) {
-  uint8_t a, b;
-  bool ledAdapter, ledFault;
-  computeOutputs(now, a, b, ledAdapter, ledFault);
-  if (!g_outputsValid || a != g_595ByteA || b != g_595ByteB ||
-      ledAdapter != g_ledAdapter || ledFault != g_ledFault) {
-    applyOutputs();
-  }
+// 主循环每轮调用：期望输出与已输出不一致时才移位（采样后适配器供电状态
+// 变化等在这里生效），状态没变不打扰 595。
+static void serviceOutputs() {
+  if (!g_outputsValid || computeOutputs() != g_595Byte) applyOutputs();
 }
 
 // ---------- 采样 ----------
@@ -1065,10 +1023,6 @@ void setup() {
   pinMode(PIN_MUX_S0, OUTPUT);
   pinMode(PIN_MUX_S1, OUTPUT);
   pinMode(PIN_MUX_S2, OUTPUT);
-  pinMode(PIN_LED_ADAPTER, OUTPUT);
-  pinMode(PIN_LED_FAULT, OUTPUT);
-  digitalWrite(PIN_LED_ADAPTER, LOW);
-  digitalWrite(PIN_LED_FAULT, LOW);
   pinMode(PIN_BOOT_BUTTON, INPUT_PULLUP);
 
   // 上电第一件事：移出安全态（继电器全断、适配器保持导通），再做任何决策
@@ -1089,7 +1043,7 @@ void setup() {
   g_health.setThresholds(cfg().fullV, cfg().chargeMinV);
 
   // 先读完全部电压，再进主循环做适配器/充电决策；采样后立即刷 LED，
-  // 不用等第一个 5 秒周期才亮供电灯
+  // 不用等第一个 5 秒周期才亮适配器灯
   sampleAll();
   applyOutputs();
   Serial.printf("battery-switch-v3 fw %s boot, device %s\n", kFwVersion, cfg().deviceName.c_str());
@@ -1146,6 +1100,6 @@ void loop() {
     publishState();
   }
 
-  serviceLeds(millis());  // LED 状态变化/故障闪烁（变化时才移位）
+  serviceOutputs();  // LED 状态变化（变化时才移位）
   delay(10);
 }
