@@ -36,7 +36,7 @@
 #include "pack_health.h"
 #include "settings.h"
 
-static const char* kFwVersion = "1.1.5";
+static const char* kFwVersion = "1.2.0";
 
 // ---------- 引脚 ----------
 static const int PIN_V_BAT_ADC   = 1;
