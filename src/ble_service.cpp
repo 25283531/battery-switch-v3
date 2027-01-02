@@ -85,12 +85,20 @@ void BleService::begin(const String& name) {
 
   svc->start();
 
+  // 广播包只有 31 字节：128 位 UUID(18B)+标志位放广播包，
+  // 设备名(18 字符)放扫描响应包。混在一个包里会超长导致广播起不来
+  // （2027-01-02 实机：日志打印 advertising 但手机扫不到）。
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
-  adv->addServiceUUID(kServiceUuid);
-  adv->setName(name.c_str());
+  NimBLEAdvertisementData advData;
+  advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
+  advData.addServiceUUID(kServiceUuid);
+  adv->setAdvertisementData(advData);
+  NimBLEAdvertisementData scanData;
+  scanData.setName(name.c_str());
+  adv->setScanResponseData(scanData);
   adv->enableScanResponse(true);
-  NimBLEDevice::startAdvertising();
-  Serial.printf("[ble] advertising as %s\n", name.c_str());
+  bool ok = NimBLEDevice::startAdvertising();
+  Serial.printf("[ble] advertising as %s (%s)\n", name.c_str(), ok ? "ok" : "FAILED");
 }
 
 bool BleService::connected() const {
