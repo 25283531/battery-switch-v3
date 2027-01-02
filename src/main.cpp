@@ -36,7 +36,7 @@
 #include "pack_health.h"
 #include "settings.h"
 
-static const char* kFwVersion = "1.1.2";
+static const char* kFwVersion = "1.1.3";
 
 // ---------- 引脚 ----------
 static const int PIN_V_BAT_ADC   = 1;
@@ -649,7 +649,18 @@ static String buildStatusPage() {
        String(e.day.solarWh, 0) + " Wh，今日用电 " + String(e.day.loadWh, 0) +
        " Wh，适配器占比 " + String(EnergyStats::adapterSharePct(e.day), 0) +
        "%</p><p>固件 v" + String(kFwVersion) + "，设备名 " + cfg().deviceName +
-       "（" + cfg().deviceName + ".local）</p></body></html>";
+       "（" + cfg().deviceName + ".local）</p>"
+       "<h3>配网 / 设置</h3>"
+       "<p>WiFi 名称 <input id=ssid size=24><br>WiFi 密码 <input id=pass type=password size=24><br>"
+       "MQTT 服务器 <input id=mhost size=24 placeholder=可选><br>"
+       "MQTT 用户 <input id=muser size=24 placeholder=可选> 密码 <input id=mpass type=password size=16 placeholder=可选><br>"
+       "<button onclick=save()>保存并连接</button> <span id=msg></span></p>"
+       "<script>function save(){var b={ssid:ssid.value,pass:pass.value};"
+       "if(mhost.value){b.mqtt_host=mhost.value;b.mqtt_user=muser.value;b.mqtt_pass=mpass.value;b.mqtt_enabled=true;}"
+       "fetch('/api/settings',{method:'POST',body:JSON.stringify(b)}).then(r=>r.text())"
+       ".then(t=>msg.textContent='已保存，设备正在连接 WiFi，热点即将消失：'+t)"
+       ".catch(e=>msg.textContent='提交失败 '+e);}</script>"
+       "</body></html>";
   return h;
 }
 
@@ -779,11 +790,32 @@ static void mqttCallback(char* topic, byte* payload, unsigned int length) {
 }
 
 // 按当前设置（重）连 WiFi；无 SSID 时保持配网模式（BLE 广播，逻辑独立运行）
+static void startHttp() {
+  if (g_httpStarted) return;
+  g_httpStarted = true;
+  g_http.begin(
+      []() { return buildFullStateJson(); },
+      []() { return buildSettingsJson(); },
+      [](const String& body, String& err) { return applySettingsJson(body, err, false); },
+      [](const String& body, String& err) { return applyCommandJson(body, err); },
+      []() { return buildStatusPage(); });
+  Serial.println("[http] lan api started");
+}
+
+// 无 SSID 时开热点配网：手机连 BatterySwitch-Setup，浏览器开 192.168.4.1 填表。
+// BLE 配网同时保留。注意顺序：先 WiFi.mode 初始化网络栈，再 startHttp，
+// 反过来 WebServer.begin() 会在 lwIP 空队列断言重启（2027-01-02 实机复现）。
+static void startProvisioningAp() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP("BatterySwitch-Setup");
+  Serial.printf("[wifi] no ssid configured, provisioning AP BatterySwitch-Setup, http://%s/\n",
+                WiFi.softAPIP().toString().c_str());
+  startHttp();
+}
+
 static void startWifi() {
   if (!wifiConfigured()) {
-    // 注意：WiFi 栈从未初始化时不能调 WiFi.disconnect()，
-    // Arduino-ESP32 3.x 会在空队列上断言重启（2027-01-02 实机复现）。
-    Serial.println("[wifi] no ssid configured, provisioning mode (BLE)");
+    startProvisioningAp();
     return;
   }
   WiFi.mode(WIFI_STA);
@@ -803,16 +835,7 @@ static void serviceNetwork(uint32_t now) {
       Serial.printf("[mdns] http://%s.local/\n", cfg().deviceName.c_str());
     }
     g_ble.notifyInfo(buildInfoJson());
-    if (!g_httpStarted) {
-      g_httpStarted = true;
-      g_http.begin(
-          []() { return buildFullStateJson(); },
-          []() { return buildSettingsJson(); },
-          [](const String& body, String& err) { return applySettingsJson(body, err, false); },
-          [](const String& body, String& err) { return applyCommandJson(body, err); },
-          []() { return buildStatusPage(); });
-      Serial.println("[http] lan api started");
-    }
+    startHttp();
   }
   g_wifiWasConnected = connected;
 
