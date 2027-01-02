@@ -124,6 +124,7 @@ static BleService g_ble;               // BLE 配网 + 近场控制
 static HttpApi g_http;                 // 局域网 HTTP API
 static String g_bleName;               // BatterySwitch-XXXX
 static bool g_wifiWasConnected = false;
+static bool g_httpStarted = false;
 static bool g_bleWasConnected = false;
 static const Settings& cfg() { return g_settingsStore.get(); }
 
@@ -850,6 +851,16 @@ static void serviceNetwork(uint32_t now) {
       Serial.printf("[mdns] http://%s.local/\n", cfg().deviceName.c_str());
     }
     g_ble.notifyInfo(buildInfoJson());
+    if (!g_httpStarted) {
+      g_httpStarted = true;
+      g_http.begin(
+          []() { return buildFullStateJson(); },
+          []() { return buildSettingsJson(); },
+          [](const String& body, String& err) { return applySettingsJson(body, err, false); },
+          [](const String& body, String& err) { return applyCommandJson(body, err); },
+          []() { return buildStatusPage(); });
+      Serial.println("[http] lan api started");
+    }
   }
   g_wifiWasConnected = connected;
 
@@ -1058,14 +1069,9 @@ void setup() {
   g_ble.setSettingsValue(buildSettingsJson());
   g_ble.notifyInfo(buildInfoJson());
 
-  // 局域网 HTTP API（WiFi 连上后可访问，mDNS 名 <device_name>.local）
-  g_http.begin(
-      []() { return buildFullStateJson(); },
-      []() { return buildSettingsJson(); },
-      [](const String& body, String& err) { return applySettingsJson(body, err, false); },
-      [](const String& body, String& err) { return applyCommandJson(body, err); },
-      []() { return buildStatusPage(); });
-
+  // 局域网 HTTP API 在 WiFi 首次连上时才启动（见 serviceNetwork）。
+  // 注意：网络栈未初始化时调 WebServer.begin() 会在 lwIP 空队列上
+  // 断言重启（xQueueSemaphoreTake，2027-01-02 实机复现），setup 里不能提前开。
   startWifi();  // 无 SSID 时进配网模式，充放电逻辑照常独立运行
 }
 
