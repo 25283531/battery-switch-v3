@@ -73,7 +73,7 @@ static const float V_SWITCH_LEAD   = 0.5f;   // 充电组追上第二低组 +0.5
 
 static const uint32_t T_ADAPTER_ON_MS   = 60UL * 1000;        // 60 秒
 static const uint32_t T_ADAPTER_OFF_MS  = 5UL * 60 * 1000;    // 5 分钟
-static const uint32_t T_LOW_CURRENT_MS  = 10UL * 60 * 1000;   // 低电流退出 10 分钟
+static const uint32_t T_LOW_CURRENT_MS  = 3UL * 60 * 1000;    // 低电流退出 3 分钟
 static const uint32_t T_REENTRY_WAIT_MS = 10UL * 60 * 1000;   // 低电流退出后冷却 10 分钟再试
 static const uint32_t T_RELAY_DEAD_MS   = 100;                // 换组死区：先断后合
 static const uint32_t T_RELAY_SETTLE_MS = 200;                // 吸合后等触点稳再信电流读数
@@ -214,7 +214,7 @@ static void sampleAll() {
 }
 
 // ---------- 电池组判断 ----------
-static bool packConnected(int i) { return g_m.bat[i] >= V_EMPTY; }
+static bool packConnected(int i) { return g_m.bat[i] >= V_EMPTY && g_m.bat[i] <= 13.5f; }  // >13.5V=接线异常/误接适配器，不参与判断
 static bool packFault(int i)     { return packConnected(i) && g_m.bat[i] < cfg().chargeMinV; }
 // 待报废的组退出充电选择（不再继续"煮"坏电池；放电是硬件行为，不受影响）
 static bool packEligible(int i)  { return g_m.bat[i] >= cfg().chargeMinV && g_m.bat[i] < cfg().fullV && !g_health.isScrap(i); }
@@ -323,7 +323,14 @@ static void adapterLogic(uint32_t now) {
 
 // ---------- 充电逻辑 ----------
 static void chargeLogic(uint32_t now) {
+  // 太阳能判据修正（2027-01-02 实机：夜间继电器吸合后充电母线被电池电压顶住，
+  // 母线11.32V>10.5V误判有太阳能、电流-0.16A仍循环吸合）。
+  // 进入充电要求母线高于目标组+0.3V；充电中以电流为准，无电流/负电流退出。
   bool solarPresent = g_m.chargeBusV > V_SOLAR_PRESENT;
+  if (g_chargingPack == 0 && solarPresent) {
+    int t = lowestEligiblePack(0);
+    if (t > 0 && g_m.chargeBusV < g_m.bat[t - 1] + 0.3f) solarPresent = false;
+  }
 
   if (g_chargingPack == 0 && g_pendingPack < 0) {
     // 没在充：有太阳能、过了冷却期、且有可充的组 → 选最低组开充
@@ -355,9 +362,14 @@ static void chargeLogic(uint32_t now) {
     requestChargePack(0, now);
     return;
   }
-  // 电流太小持续 10 分钟（云遮/黄昏/控制器停充）：退出并冷却，防止反复吸合
+  // 负电流（电池往控制器倒灌）立即退出；电流太小持续3分钟退出并冷却
+  if (now - g_relayOnSinceMs >= T_RELAY_SETTLE_MS && g_m.chargeA < -0.05f) {
+    requestChargePack(0, now);
+    g_chargeInhibitUntilMs = now + T_REENTRY_WAIT_MS;
+    return;
+  }
   if (now - g_relayOnSinceMs >= T_RELAY_SETTLE_MS) {
-    if (g_m.chargeA < I_CHARGE_MIN) {
+    if (g_m.chargeA < 0.2f) {
       if (g_lowCurrentSinceMs == 0) g_lowCurrentSinceMs = now;
       if (now - g_lowCurrentSinceMs >= T_LOW_CURRENT_MS) {
         requestChargePack(0, now);
