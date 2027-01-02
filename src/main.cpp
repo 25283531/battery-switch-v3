@@ -36,7 +36,7 @@
 #include "pack_health.h"
 #include "settings.h"
 
-static const char* kFwVersion = "1.1.0";
+static const char* kFwVersion = "1.1.1";
 
 // ---------- 引脚 ----------
 static const int PIN_V_BAT_ADC   = 1;
@@ -780,7 +780,8 @@ static void mqttCallback(char* topic, byte* payload, unsigned int length) {
 // 按当前设置（重）连 WiFi；无 SSID 时保持配网模式（BLE 广播，逻辑独立运行）
 static void startWifi() {
   if (!wifiConfigured()) {
-    WiFi.disconnect(true);
+    // 注意：WiFi 栈从未初始化时不能调 WiFi.disconnect()，
+    // Arduino-ESP32 3.x 会在空队列上断言重启（2027-01-02 实机复现）。
     Serial.println("[wifi] no ssid configured, provisioning mode (BLE)");
     return;
   }
