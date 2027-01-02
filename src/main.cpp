@@ -484,6 +484,16 @@ static String buildFullStateJson() {
   doc["load_bus_v"] = roundf(g_m.loadBusV * 100) / 100.0f;
   doc["charge_bus_v"] = roundf(g_m.chargeBusV * 100) / 100.0f;
   doc["mode"] = modeString();
+  // App 统一按 BLE 精简格式解析（bat 数组等），局域网/云端全量 JSON 补齐别名字段，
+  // 否则 App 切到局域网通道时电池组显示"没有电池数据"（2027-01-02 实机复现）。
+  JsonArray batArr = doc["bat"].to<JsonArray>();
+  for (int i = 0; i < PACK_COUNT; i++) batArr.add(roundf(g_m.bat[i] * 100) / 100.0f);
+  JsonArray scrapArr = doc["scrap"].to<JsonArray>();
+  for (int i = 0; i < PACK_COUNT; i++) scrapArr.add(g_health.isScrap(i));
+  doc["charging"] = g_chargingPack;
+  doc["highest"] = highestPack();
+  doc["load_v"] = roundf(g_m.loadBusV * 100) / 100.0f;
+  doc["charge_v"] = roundf(g_m.chargeBusV * 100) / 100.0f;
   String faults;
   for (int i = 0; i < PACK_COUNT; i++) {
     if (packFault(i)) {
